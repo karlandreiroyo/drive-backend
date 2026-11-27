@@ -10,6 +10,7 @@ import com.example.d_r_i_v_e.ml.DetectionResult
 import com.example.d_r_i_v_e.ml.DriverMonitorFrame
 import com.example.d_r_i_v_e.repository.DriveRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 data class DetectionEvent(
     val label: String,
@@ -74,7 +78,15 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         lastEventClearJob?.cancel()
         lastEventClearJob = viewModelScope.launch {
             delay(LAST_EVENT_TTL_MS)
-            if (_lastEvent.value === event) _lastEvent.value = null
+            if (_lastEvent.value === event) {
+                _lastEvent.value = null
+                relayToCloudflare(
+                    drowsy = false,
+                    label = "Active Monitoring",
+                    confidence = 0f,
+                    timestamp = System.currentTimeMillis()
+                )
+            }
         }
     }
 
@@ -120,6 +132,12 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
                 activeTrip = trip
                 _sessionStartedAt.value = trip.startTime
                 _sessionState.value = DrivingSessionState.Active
+                relayToCloudflare(
+                    drowsy = false,
+                    label = "Active Monitoring",
+                    confidence = 0f,
+                    timestamp = startedAt
+                )
                 Log.d(TAG, "Session startup: trip ready, synced=${trip.isSynced}")
             } catch (e: CancellationException) {
                 throw e
@@ -167,6 +185,12 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
             if (activeTrip?.id != trip.id || _sessionState.value != DrivingSessionState.Active) return@launch
             _sessionDetectionCount.update { it + 1 }
             publishLastEvent(event)
+            relayToCloudflare(
+                drowsy = true,
+                label = event.label,
+                confidence = event.confidence,
+                timestamp = event.timestamp
+            )
             _sessionIncidents.update { (it + event).takeLast(500) }
             _logStatus.value = LocalLogStatus.Saving
             try {
@@ -212,6 +236,12 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         _monitorFrame.value = null
         _logStatus.value = LocalLogStatus.Idle
         _statusMessage.value = null
+        relayToCloudflare(
+            drowsy = false,
+            label = "Session Ended",
+            confidence = 0f,
+            timestamp = finishedAt
+        )
 
         viewModelScope.launch {
             var syncedOnline = false
@@ -274,6 +304,12 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         _monitorFrame.value = null
         _logStatus.value = LocalLogStatus.Idle
         _statusMessage.value = null
+        relayToCloudflare(
+            drowsy = false,
+            label = "Waiting",
+            confidence = 0f,
+            timestamp = System.currentTimeMillis()
+        )
         if (trip != null) {
             viewModelScope.launch {
                 try {
@@ -287,10 +323,54 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Non-blocking background POST to Cloudflare Worker for Web Dashboard sync. */
+    private fun relayToCloudflare(
+        drowsy: Boolean,
+        label: String,
+        confidence: Float,
+        timestamp: Long
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL(CLOUDFLARE_UPDATE_URL)
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                    doOutput = true
+                }
+
+                val jsonPayload = JSONObject().apply {
+                    put("drowsy", drowsy)
+                    put("label", label)
+                    put("confidence", confidence.toDouble())
+                    put("timestamp", timestamp)
+                }.toString()
+
+                connection.outputStream.use { os ->
+                    os.write(jsonPayload.toByteArray(Charsets.UTF_8))
+                }
+
+                val responseCode = connection.responseCode
+                Log.d(TAG, "Cloudflare relay status: $responseCode ($label)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Cloudflare relay skipped (offline or timeout): ${e.message}")
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
     private companion object {
         const val TAG = "DetectionViewModel"
 
         /** Gaano katagal mananatili ang lastEvent pagkatapos ng huling detection. */
         const val LAST_EVENT_TTL_MS = 5_000L
+
+        const val CLOUDFLARE_UPDATE_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/update"
     }
 }
