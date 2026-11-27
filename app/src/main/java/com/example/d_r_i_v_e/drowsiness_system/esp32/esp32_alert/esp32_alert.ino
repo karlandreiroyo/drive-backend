@@ -1,29 +1,23 @@
 /*
- * ESP32 Drowsiness Alert Controller (Serial + Local HTTP + Cloudflare Relay)
- * -------------------------------------------------------------------------
- * Drives 6 vibration motors + 1 buzzer:
- *  1) Local Mobile App over Wi-Fi (HTTP, port 80): GET /, /alert, /clear, /status
- *  2) Cloud Relay Polling (HTTPS): GET https://drive-app-relay.webcam-cloud-server.workers.dev/status
- *  3) Raspberry Pi / PC bridge over Serial (USB) or Serial2 (UART)
+ * ESP32 Drowsiness Alert Controller (Serial + Local HTTP + Cloudflare Relay + WiFiMulti)
  */
 
 #include <WiFi.h>
+#include <WiFiMulti.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 
-// ---- Wi-Fi (2.4 GHz only) ----
-const char* WIFI_SSID = "Mosh";
-const char* WIFI_PASS = "09666741206";
+WiFiMulti wifiMulti;
 
 // ---- Cloudflare Relay URL ----
 const char* CLOUD_STATUS_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/status";
-const unsigned long CLOUD_POLL_INTERVAL_MS = 350;  // Fast polling (~3x per second)
+const unsigned long CLOUD_POLL_INTERVAL_MS = 350;
 const int CLOUD_HTTP_TIMEOUT_MS = 1200;
 
 WebServer server(80);
 
-// ---- Pin assignments ----
+// ---- Hardware Pins ----
 const int motorPins[6] = {4, 16, 17, 18, 19, 21};
 const int buzzerPin = 23;
 const int RX_PIN = 26;
@@ -33,8 +27,7 @@ const int TX_PIN = 27;
 const unsigned long PULSE_ON_MS = 500;
 const unsigned long PULSE_OFF_MS = 300;
 const unsigned long FAILSAFE_TIMEOUT_MS = 5000;
-const unsigned long HTTP_ALERT_MAX_MS = 0;
-const unsigned long WIFI_RETRY_MS = 10000;
+const unsigned long WIFI_RETRY_MS = 5000;
 const unsigned int MAX_LINE_LEN = 120;
 
 // ---- State ----
@@ -46,7 +39,6 @@ bool readyAnnounced = false;
 bool wifiWasConnected = false;
 unsigned long lastPulseChange = 0;
 unsigned long lastCommandTime = 0;
-unsigned long alertStartedAt = 0;
 unsigned long lastWifiRetry = 0;
 unsigned long lastCloudPoll = 0;
 
@@ -72,7 +64,6 @@ void startAlert(bool fromSerial) {
     alertActive = true;
     pulseOn = true;
     lastPulseChange = millis();
-    alertStartedAt = millis();
     setOutputs(true);
     broadcast("ALERT_ON");
   }
@@ -97,7 +88,7 @@ void failSafeStop(const char *reason) {
   broadcast(reason);
 }
 
-// ---------- Local HTTP (mobile app hotspot mode) ----------
+// ---------- Local HTTP ----------
 void sendJson(int code, const String &body) {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Cache-Control", "no-store");
@@ -138,7 +129,7 @@ void pollCloudflareRelay() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   WiFiClientSecure client;
-  client.setInsecure();  // Skip root CA verification for fast Cloudflare TLS handshake
+  client.setInsecure();
   HTTPClient http;
   http.setConnectTimeout(CLOUD_HTTP_TIMEOUT_MS);
   http.setTimeout(CLOUD_HTTP_TIMEOUT_MS);
@@ -147,7 +138,7 @@ void pollCloudflareRelay() {
     int httpCode = http.GET();
     if (httpCode == 200) {
       String payload = http.getString();
-      payload.replace(" ", "");  // Normalize whitespace around colons
+      payload.replace(" ", "");
       bool cloudDrowsy = payload.indexOf("\"drowsy\":true") != -1;
 
       if (cloudDrowsy && !lastCloudDrowsy) {
@@ -163,7 +154,7 @@ void pollCloudflareRelay() {
   }
 }
 
-// ---------- Serial (Raspberry Pi / PC bridge) ----------
+// ---------- Serial ----------
 void handleCommand(const String &cmd, bool fromUsb) {
   lastCommandTime = millis();
   if (cmd == "PING") {
@@ -222,9 +213,14 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.println("Connecting to Wi-Fi (non-blocking)...");
+
+  // Known 2.4 GHz Wi-Fi / Hotspot networks
+  wifiMulti.addAP("Dace", "Shin09666741206");
+  wifiMulti.addAP("PiCam", "12345678");
+  wifiMulti.addAP("Mosh", "09666741206");
+
+  Serial.println("Scanning for available Wi-Fi networks...");
+  wifiMulti.run();
 
   server.on("/", handleRoot);
   server.on("/alert", handleApiAlert);
@@ -235,7 +231,7 @@ void setup() {
 
   lastCommandTime = millis();
   broadcast("READY");
-  Serial.println("ESP32 alert controller ready (Serial + Local HTTP + Cloudflare Relay).");
+  Serial.println("ESP32 alert controller ready (WiFiMulti + Cloudflare Relay).");
 }
 
 void loop() {
@@ -245,25 +241,24 @@ void loop() {
 
   unsigned long now = millis();
 
+  if (WiFi.status() != WL_CONNECTED && now - lastWifiRetry >= WIFI_RETRY_MS) {
+    lastWifiRetry = now;
+    wifiMulti.run();
+  }
+
   bool connected = (WiFi.status() == WL_CONNECTED);
   if (connected && !wifiWasConnected) {
-    Serial.println("Wi-Fi connected!");
+    Serial.print("Wi-Fi connected to: ");
+    Serial.println(WiFi.SSID());
     Serial.print("Local IP: http://");
     Serial.println(WiFi.localIP());
     Serial.print("Polling Cloudflare Relay: ");
     Serial.println(CLOUD_STATUS_URL);
   } else if (!connected && wifiWasConnected) {
-    Serial.println("Wi-Fi lost, retrying...");
+    Serial.println("Wi-Fi lost, scanning for another network...");
   }
   wifiWasConnected = connected;
 
-  if (!connected && now - lastWifiRetry >= WIFI_RETRY_MS) {
-    lastWifiRetry = now;
-    WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-  }
-
-  // Poll Cloudflare Relay every 350ms when connected to internet
   if (connected && now - lastCloudPoll >= CLOUD_POLL_INTERVAL_MS) {
     lastCloudPoll = now;
     pollCloudflareRelay();
@@ -279,10 +274,6 @@ void loop() {
 
     if (alertFromSerial && now - lastCommandTime >= FAILSAFE_TIMEOUT_MS) {
       failSafeStop("FAILSAFE_TIMEOUT");
-    }
-
-    if (!alertFromSerial && HTTP_ALERT_MAX_MS > 0 && now - alertStartedAt >= HTTP_ALERT_MAX_MS) {
-      failSafeStop("HTTP_ALERT_TIMEOUT");
     }
   }
 }
