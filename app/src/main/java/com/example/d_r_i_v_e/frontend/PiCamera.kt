@@ -1,14 +1,11 @@
 package com.example.d_r_i_v_e.frontend
 
-import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,6 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -71,6 +70,7 @@ internal class PiCameraHandle(
 ) {
     val state: PiCameraState get() = stateHolder.value
     fun setPiIp(value: String) = controller.setPiIp(value)
+    fun useCloudflarePreset() = controller.useCloudflarePreset()
     fun connectToPi() = controller.connectToPi()
 }
 
@@ -121,15 +121,22 @@ private enum class PiTone(val color: Color) {
 private fun PiCameraState.isFailure(): Boolean =
     message.startsWith("Cannot") || message.contains("failed")
 
-private fun piSummary(enabled: Boolean, isDrivingActive: Boolean, state: PiCameraState): Pair<String, PiTone> = when {
-    !enabled -> "Off" to PiTone.Off
-    state.ipError -> "Invalid Pi IP address" to PiTone.Error
-    state.isPlaying -> "Live · ${state.piIp}" to PiTone.Ok
-    state.isFailure() -> state.message to PiTone.Error
-    state.isBusy || state.isRequested -> state.message to PiTone.Pending
-    state.message == "Pi connected" -> "Connected · starts with session" to PiTone.Ok
-    !isDrivingActive -> "Starts with your driving session" to PiTone.Off
-    else -> state.message to PiTone.Pending
+private fun piSummary(enabled: Boolean, isDrivingActive: Boolean, state: PiCameraState): Pair<String, PiTone> {
+    val targetLabel = if (state.piIp.startsWith("ws", ignoreCase = true) || state.piIp.startsWith("http", ignoreCase = true)) {
+        "Cloudflare Online"
+    } else {
+        state.piIp
+    }
+    return when {
+        !enabled -> "Off" to PiTone.Off
+        state.ipError -> "Invalid Pi address" to PiTone.Error
+        state.isPlaying -> "Live · $targetLabel" to PiTone.Ok
+        state.isFailure() -> state.message to PiTone.Error
+        state.isBusy || state.isRequested -> state.message to PiTone.Pending
+        state.message == "Pi connected" -> "Connected · starts with session" to PiTone.Ok
+        !isDrivingActive -> "Starts with your driving session" to PiTone.Off
+        else -> state.message to PiTone.Pending
+    }
 }
 
 @Composable
@@ -222,11 +229,11 @@ private fun PiCameraSettingsDialog(
                     value = state.piIp,
                     onValueChange = handle::setPiIp,
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Pi IP address") },
+                    label = { Text("Pi IP or Cloudflare URL") },
                     singleLine = true,
                     isError = state.ipError,
                     enabled = !locked,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White,
@@ -235,7 +242,23 @@ private fun PiCameraSettingsDialog(
                         unfocusedLabelColor = Color.LightGray
                     )
                 )
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                Row {
+                    TextButton(
+                        onClick = handle::useCloudflarePreset,
+                        enabled = !locked
+                    ) {
+                        Text("Use Cloudflare Online", color = if (locked) Color.Gray else accent, fontSize = 12.sp)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = { handle.setPiIp("10.42.0.1") },
+                        enabled = !locked
+                    ) {
+                        Text("Use Local Hotspot", color = if (locked) Color.Gray else accent, fontSize = 12.sp)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = state.message,
                     color = if (state.ipError || state.isFailure()) Color(0xFFFF6B6B) else Color.LightGray,
@@ -244,7 +267,7 @@ private fun PiCameraSettingsDialog(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = when {
-                        state.isRequested -> "End the driving session to change the IP address."
+                        state.isRequested -> "End the driving session to change the camera source."
                         !isDrivingActive -> "The Pi camera starts and stops with your driving session."
                         else -> "Pi Camera is now displayed as the main video feed."
                     },
@@ -264,13 +287,11 @@ private fun PiCameraSettingsDialog(
     )
 }
 
-/**
- * Pi Camera Main Preview na sumasakop sa buong preview box kapag naka-on ang Pi Camera switch.
- */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 internal fun PiCameraMainPreview(handle: PiCameraHandle, modifier: Modifier = Modifier) {
     val state = handle.state
+    val cloudBitmap = state.cloudFrame
 
     Box(
         modifier = modifier
@@ -278,24 +299,34 @@ internal fun PiCameraMainPreview(handle: PiCameraHandle, modifier: Modifier = Mo
             .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
-        AndroidView(
-            factory = { viewContext ->
-                PlayerView(viewContext).apply {
-                    useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                }
-            },
-            update = { view ->
-                view.player = state.player
-                view.keepScreenOn = state.isPlaying
-            },
-            onRelease = { view ->
-                view.keepScreenOn = false
-                view.player = null
-            },
-            modifier = Modifier.matchParentSize()
-        )
+        if (cloudBitmap != null) {
+            Image(
+                bitmap = cloudBitmap.asImageBitmap(),
+                contentDescription = "Pi Cloud Camera Feed",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.matchParentSize()
+            )
+        } else if (state.player != null) {
+            AndroidView(
+                factory = { viewContext ->
+                    PlayerView(viewContext).apply {
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                    }
+                },
+                update = { view ->
+                    view.player = state.player
+                    view.keepScreenOn = state.isPlaying
+                },
+                onRelease = { view ->
+                    view.keepScreenOn = false
+                    view.player = null
+                },
+                modifier = Modifier.matchParentSize()
+            )
+        }
+
         if (!state.isPlaying) {
             if (state.isRequested && !state.isFailure()) {
                 CircularProgressIndicator(

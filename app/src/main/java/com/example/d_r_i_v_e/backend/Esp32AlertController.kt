@@ -11,8 +11,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -27,11 +29,11 @@ class Esp32AlertController(
 
     // Timing thresholds:
     private val DROWSY_THRESHOLD_MS = 100L
-    private val ALERT_DURATION_MS = 3_000L   // Pinalawig natin sa 3 segundo para sapat ang tagal ng gising/alarm sa driver
-    private val COOLDOWN_DURATION_MS = 2_000L // 2 segundo na pahinga bago muling tumunog kung sakaling drowsy pa rin
+    private val ALERT_DURATION_MS = 3_000L
+    private val COOLDOWN_DURATION_MS = 2_000L
 
     // Network tuning
-    private val REQUEST_TIMEOUT_MS = 2_000L
+    private val REQUEST_TIMEOUT_MS = 2_500L
     private val MAX_RETRIES = 3
 
     @Volatile private var state = AlertState.IDLE
@@ -48,9 +50,19 @@ class Esp32AlertController(
     private val _alertActive = MutableStateFlow(false)
     val alertActive: StateFlow<Boolean> = _alertActive
 
-    private val client: OkHttpClient by lazy {
+    private val localClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .socketFactory(WifiSocketFactory(DriveApplication.instance))
+            .connectTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private val cloudClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
             .connectTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -66,7 +78,6 @@ class Esp32AlertController(
 
         when (state) {
             AlertState.IDLE -> {
-                // Tanging kapag may nadetect na drowsiness ang system saka lamang magti-trigger
                 if (isDrowsy) {
                     if (drowsyStartMs < 0) drowsyStartMs = now
                     val elapsed = now - drowsyStartMs
@@ -79,7 +90,6 @@ class Esp32AlertController(
             }
 
             AlertState.ALERTING -> {
-                // Hahayaan muna nating tumunog ang hardware sa loob ng 3 segundo (ALERT_DURATION_MS)
                 if (alertStartMs > 0 && (now - alertStartMs) >= ALERT_DURATION_MS) {
                     if (clearInFlight.compareAndSet(false, true)) {
                         scope.launch { tryClear(requestGeneration, enteringCooldown = true) }
@@ -88,7 +98,6 @@ class Esp32AlertController(
             }
 
             AlertState.COOLDOWN -> {
-                // Titigil muna ng 2 segundo bago payagang mag-alarm ulit sakaling drowsy pa rin ang driver
                 if (cooldownStartMs > 0 && (now - cooldownStartMs) >= COOLDOWN_DURATION_MS) {
                     state = AlertState.IDLE
                     drowsyStartMs = -1L
@@ -101,7 +110,7 @@ class Esp32AlertController(
     }
 
     fun forceStop(scope: CoroutineScope) {
-        Log.i(TAG, "forceStop() - sending /clear and resetting state")
+        Log.i(TAG, "forceStop() - sending clear and resetting state")
         monitoringEnabled = false
         val requestGeneration = generation.incrementAndGet()
         state = AlertState.IDLE
@@ -127,13 +136,13 @@ class Esp32AlertController(
         try {
             requestMutex.withLock {
                 if (requestGeneration != generation.get() || !monitoringEnabled) return@withLock
-                val url = "${baseUrlProvider().trimEnd('/')}/alert"
-                val success = sendWithRetry(url)
+                val baseUrl = baseUrlProvider().trimEnd('/')
+                val success = sendTriggerWithRetry(baseUrl, turnOn = true)
                 if (requestGeneration != generation.get() || !monitoringEnabled) return@withLock
                 if (success) {
                     _alertActive.value = true
                     state = AlertState.ALERTING
-                    alertStartMs = System.currentTimeMillis() // Itatala kung kailan nagsimula ang 3-second alarm
+                    alertStartMs = System.currentTimeMillis()
                     Log.i(TAG, "State -> ALERTING (Nag-aalarm ang hardware nang sapat ang haba)")
                 } else {
                     Log.w(TAG, "tryAlert() exhausted retries - staying IDLE")
@@ -148,8 +157,8 @@ class Esp32AlertController(
         try {
             requestMutex.withLock {
                 if (!forced && requestGeneration != generation.get()) return@withLock
-                val url = "${baseUrlProvider().trimEnd('/')}/clear"
-                val success = sendWithRetry(url)
+                val baseUrl = baseUrlProvider().trimEnd('/')
+                val success = sendTriggerWithRetry(baseUrl, turnOn = false)
                 if (!forced && requestGeneration != generation.get()) return@withLock
                 if (success) {
                     _alertActive.value = false
@@ -173,27 +182,37 @@ class Esp32AlertController(
         }
     }
 
-    private suspend fun sendWithRetry(url: String): Boolean =
+    private suspend fun sendTriggerWithRetry(baseUrl: String, turnOn: Boolean): Boolean =
         withContext(Dispatchers.IO) {
+            val isCloud = baseUrl.startsWith("https://", ignoreCase = true)
+            val activeClient = if (isCloud) cloudClient else localClient
+            val targetUrl = if (isCloud) "$baseUrl/update" else "$baseUrl/${if (turnOn) "alert" else "clear"}"
+
             repeat(MAX_RETRIES) { attempt ->
                 val n = attempt + 1
                 val request = try {
-                    Request.Builder().url(url).get().build()
+                    if (isCloud) {
+                        val json = """{"drowsy":$turnOn,"label":"${if (turnOn) "Drowsiness Detected" else "Alert"}","confidence":1.0,"timestamp":${System.currentTimeMillis()}}"""
+                        val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+                        Request.Builder().url(targetUrl).post(body).build()
+                    } else {
+                        Request.Builder().url(targetUrl).get().build()
+                    }
                 } catch (e: IllegalArgumentException) {
-                    Log.e(TAG, "[$n/$MAX_RETRIES] Invalid URL [$url]: ${e.message}")
+                    Log.e(TAG, "[$n/$MAX_RETRIES] Invalid URL [$targetUrl]: ${e.message}")
                     return@withContext false
                 }
 
                 try {
-                    client.newCall(request).execute().use { response ->
-                        Log.d(TAG, "[$n/$MAX_RETRIES] GET $url -> HTTP ${response.code}")
+                    activeClient.newCall(request).execute().use { response ->
+                        Log.d(TAG, "[$n/$MAX_RETRIES] ${if (isCloud) "POST" else "GET"} $targetUrl -> HTTP ${response.code}")
                         if (response.isSuccessful) return@withContext true
                     }
                 } catch (e: CancellationException) {
-                    Log.w(TAG, "[$n/$MAX_RETRIES] GET $url cancelled")
+                    Log.w(TAG, "[$n/$MAX_RETRIES] Request to $targetUrl cancelled")
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "[$n/$MAX_RETRIES] GET $url failed: ${e.javaClass.simpleName}: ${e.message}")
+                    Log.w(TAG, "[$n/$MAX_RETRIES] Request to $targetUrl failed: ${e.javaClass.simpleName}: ${e.message}")
                 }
             }
             false

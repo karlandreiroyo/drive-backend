@@ -1,6 +1,8 @@
 package com.example.d_r_i_v_e.backend
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -19,6 +21,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
 
 internal data class PiCameraState(
     val piIp: String,
@@ -27,16 +37,31 @@ internal data class PiCameraState(
     val isRequested: Boolean = false,
     val isPlaying: Boolean = false,
     val ipError: Boolean = false,
-    val player: ExoPlayer? = null
+    val player: ExoPlayer? = null,
+    val cloudFrame: Bitmap? = null
 )
 
 @UnstableApi
 internal class PiCameraController(context: Context) {
     private val appContext = context.applicationContext
-    // Cleanup must survive the composable leaving the screen.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val _state = MutableStateFlow(PiCameraState(PiCameraService.getPiIp(appContext)))
+
+    private val _state = MutableStateFlow(
+        PiCameraState(
+            piIp = loadSavedTarget().ifBlank { DEFAULT_CLOUD_WS_URL }
+        )
+    )
     val state = _state.asStateFlow()
+
+    private val wsClient = OkHttpClient.Builder()
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    private var activeWebSocket: WebSocket? = null
+    private val mjpegBuffer = ByteArrayOutputStream()
+
     private var generation = 0L
     private var closed = false
     private var piToStop: PiAddress? = null
@@ -45,17 +70,70 @@ internal class PiCameraController(context: Context) {
     private var stopJob: Job? = null
     private var retryCount = 0
 
+    private fun isCloudTarget(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return trimmed.startsWith("wss://", ignoreCase = true) ||
+                trimmed.startsWith("ws://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+    }
+
+    private fun loadSavedTarget(): String {
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cloudUrl = prefs.getString(KEY_CLOUD_URL, null)
+        if (!cloudUrl.isNullOrBlank()) return cloudUrl
+        return PiCameraService.getPiIp(appContext)
+    }
+
+    private fun saveCloudTarget(url: String) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CLOUD_URL, url.trim())
+            .apply()
+    }
+
+    private fun clearCloudTarget() {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_CLOUD_URL)
+            .apply()
+    }
+
+    fun useCloudflarePreset() {
+        if (closed || _state.value.isBusy || _state.value.isRequested) return
+        saveCloudTarget(DEFAULT_CLOUD_WS_URL)
+        _state.update {
+            it.copy(
+                piIp = DEFAULT_CLOUD_WS_URL,
+                ipError = false,
+                message = "Cloudflare online relay selected."
+            )
+        }
+    }
+
     fun setPiIp(value: String) {
         if (closed || _state.value.isBusy || _state.value.isRequested) return
         _state.update { it.copy(piIp = value, ipError = false) }
-        PiAddress.parse(value)?.let { PiCameraService.savePiIp(appContext, it) }
+        if (isCloudTarget(value)) {
+            saveCloudTarget(value)
+        } else {
+            PiAddress.parse(value)?.let {
+                clearCloudTarget()
+                PiCameraService.savePiIp(appContext, it)
+            }
+        }
     }
 
     private fun configuredAddress(): PiAddress? {
         val address = PiAddress.parse(_state.value.piIp)
         if (address == null) {
-            _state.update { it.copy(ipError = true, message = "Enter a valid Pi IPv4 address, without a port or http://.") }
+            _state.update {
+                it.copy(
+                    ipError = true,
+                    message = "Enter a valid Pi IPv4 address or Cloudflare wss:// URL."
+                )
+            }
         } else {
+            clearCloudTarget()
             PiCameraService.savePiIp(appContext, address)
             _state.update { it.copy(piIp = address.ip, ipError = false) }
         }
@@ -64,6 +142,36 @@ internal class PiCameraController(context: Context) {
 
     fun connectToPi() {
         if (closed || _state.value.isBusy || _state.value.isRequested) return
+        val raw = _state.value.piIp.trim()
+        if (isCloudTarget(raw)) {
+            val requestGeneration = ++generation
+            _state.update { it.copy(isBusy = true, ipError = false, message = "Testing Cloudflare relay…") }
+            val healthUrl = raw
+                .replaceFirst("wss://", "https://", ignoreCase = true)
+                .replaceFirst("ws://", "http://", ignoreCase = true)
+                .substringBefore("/ws") + "/health"
+
+            scope.launch(Dispatchers.IO) {
+                val result = runCatching {
+                    val req = Request.Builder().url(healthUrl).get().build()
+                    wsClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        resp.body?.string().orEmpty()
+                    }
+                }
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (closed || requestGeneration != generation) return@launch
+                    _state.update {
+                        it.copy(
+                            isBusy = false,
+                            message = if (result.isSuccess) "Pi connected" else "Cannot reach Cloudflare: ${result.exceptionOrNull()?.message}"
+                        )
+                    }
+                }
+            }
+            return
+        }
+
         val address = configuredAddress() ?: return
         val requestGeneration = ++generation
         _state.update { it.copy(isBusy = true, message = "Connecting to Pi…") }
@@ -71,23 +179,49 @@ internal class PiCameraController(context: Context) {
             val result = PiCameraService.connectToPi(address)
             if (closed || requestGeneration != generation) return@launch
             _state.update {
-                it.copy(isBusy = false, message = if (result.isSuccess) "Pi connected" else "Cannot reach Pi: ${result.exceptionOrNull()?.message}")
+                it.copy(
+                    isBusy = false,
+                    message = if (result.isSuccess) "Pi connected" else "Cannot reach Pi: ${result.exceptionOrNull()?.message}"
+                )
             }
         }
     }
 
     fun startML() {
         if (closed || _state.value.isRequested) return
-        val address = configuredAddress() ?: return
+        val raw = _state.value.piIp.trim()
         val requestGeneration = ++generation
         retryCount = 0
+
+        if (isCloudTarget(raw)) {
+            piToStop = null
+            saveCloudTarget(raw)
+            _state.update {
+                it.copy(
+                    isRequested = true,
+                    isBusy = false,
+                    ipError = false,
+                    message = "Connecting to Cloudflare camera…"
+                )
+            }
+            startCloudWebSocket(raw, requestGeneration)
+            return
+        }
+
+        val address = configuredAddress() ?: return
         piToStop = address
         _state.update { it.copy(isRequested = true, isBusy = true, message = "Starting Pi camera/ML…") }
         scope.launch {
             val result = PiCameraService.startML(address)
             if (!isCurrent(requestGeneration)) return@launch
             if (result.isFailure) {
-                _state.update { it.copy(isRequested = false, isBusy = false, message = "Cannot start Pi: ${result.exceptionOrNull()?.message}") }
+                _state.update {
+                    it.copy(
+                        isRequested = false,
+                        isBusy = false,
+                        message = "Cannot start Pi: ${result.exceptionOrNull()?.message}"
+                    )
+                }
                 return@launch
             }
             _state.update { it.copy(isBusy = false, message = "Pi started; waiting 3 seconds for video…") }
@@ -103,17 +237,24 @@ internal class PiCameraController(context: Context) {
         if (!_state.value.isRequested && stopJob?.isActive == true) return stopJob
         val requestGeneration = ++generation
         playbackJob?.cancel()
+        releaseCloudWebSocket()
         releasePlayer()
         val address = piToStop
         _state.update { it.copy(isRequested = false, isBusy = address != null) }
-        if (address == null) return null
+        if (address == null) {
+            _state.update { it.copy(message = "Cloudflare camera disconnected") }
+            return null
+        }
         _state.update { it.copy(message = "Stopping Pi camera/ML…") }
         return scope.launch {
             val result = PiCameraService.stopML(address)
             if (result.isSuccess && piToStop == address && !_state.value.isRequested) piToStop = null
             if (closed || requestGeneration != generation) return@launch
             _state.update {
-                it.copy(isBusy = false, message = if (result.isSuccess) "Pi camera stopped" else "Cannot reach Pi; stop not confirmed. ${result.exceptionOrNull()?.message}")
+                it.copy(
+                    isBusy = false,
+                    message = if (result.isSuccess) "Pi camera stopped" else "Cannot reach Pi; stop not confirmed. ${result.exceptionOrNull()?.message}"
+                )
             }
         }.also { stopJob = it }
     }
@@ -124,6 +265,7 @@ internal class PiCameraController(context: Context) {
         closed = true
         scope.launch {
             cleanup?.join()
+            wsClient.dispatcher.executorService.shutdown()
             scope.cancel()
         }
     }
@@ -131,18 +273,146 @@ internal class PiCameraController(context: Context) {
     private fun isCurrent(requestGeneration: Long): Boolean =
         !closed && generation == requestGeneration && _state.value.isRequested
 
+    // --- CLOUDFLARE WEBSOCKET MJPEG RECEIVER ---
+
+    private fun startCloudWebSocket(wsUrl: String, requestGeneration: Long) {
+        if (!isCurrent(requestGeneration)) return
+        releaseCloudWebSocket()
+        mjpegBuffer.reset()
+
+        val normalizedUrl = wsUrl
+            .replaceFirst("https://", "wss://", ignoreCase = true)
+            .replaceFirst("http://", "ws://", ignoreCase = true)
+
+        val request = Request.Builder().url(normalizedUrl).build()
+        watchForCloudVideo(normalizedUrl, requestGeneration)
+
+        activeWebSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                scope.launch {
+                    if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
+                    _state.update { it.copy(message = "Waiting for Pi 5 frames…") }
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return
+                handleIncomingCloudBytes(bytes.toByteArray(), normalizedUrl, requestGeneration)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                scope.launch {
+                    if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
+                    retryCloudWebSocket(normalizedUrl, requestGeneration, t.message ?: "WebSocket error")
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                scope.launch {
+                    if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
+                    retryCloudWebSocket(normalizedUrl, requestGeneration, "Stream closed ($code)")
+                }
+            }
+        })
+    }
+
+    private fun handleIncomingCloudBytes(chunk: ByteArray, wsUrl: String, requestGeneration: Long) {
+        // Direct single-frame JPEG check (FF D8 ... FF D9)
+        if (chunk.size >= 4 &&
+            chunk[0] == 0xFF.toByte() && chunk[1] == 0xD8.toByte() &&
+            chunk[chunk.size - 2] == 0xFF.toByte() && chunk[chunk.size - 1] == 0xD9.toByte()
+        ) {
+            decodeAndPublishFrame(chunk, wsUrl, requestGeneration)
+            return
+        }
+
+        // FFmpeg image2pipe chunked MJPEG stream extraction (SOI FF D8 -> EOI FF D9)
+        synchronized(mjpegBuffer) {
+            mjpegBuffer.write(chunk)
+            val data = mjpegBuffer.toByteArray()
+            var startIndex = -1
+            var i = 0
+            while (i < data.size - 1) {
+                if (data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()) {
+                    startIndex = i
+                } else if (startIndex != -1 && data[i] == 0xFF.toByte() && data[i + 1] == 0xD9.toByte()) {
+                    val frameBytes = data.copyOfRange(startIndex, i + 2)
+                    decodeAndPublishFrame(frameBytes, wsUrl, requestGeneration)
+                    val remaining = data.copyOfRange(i + 2, data.size)
+                    mjpegBuffer.reset()
+                    if (remaining.isNotEmpty()) mjpegBuffer.write(remaining)
+                    return
+                }
+                i++
+            }
+            // Prevent unbounded memory growth if SOI/EOI markers are missing
+            if (mjpegBuffer.size() > 1_000_000) {
+                mjpegBuffer.reset()
+            }
+        }
+    }
+
+    private fun decodeAndPublishFrame(jpegBytes: ByteArray, wsUrl: String, requestGeneration: Long) {
+        val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return
+        scope.launch {
+            if (!isCurrent(requestGeneration)) return@launch
+            retryCount = 0
+            watchForCloudVideo(wsUrl, requestGeneration)
+            _state.update {
+                it.copy(
+                    cloudFrame = bitmap,
+                    isPlaying = true,
+                    message = "Pi camera live (Cloudflare)"
+                )
+            }
+        }
+    }
+
+    private fun watchForCloudVideo(wsUrl: String, requestGeneration: Long) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            delay(10_000)
+            retryCloudWebSocket(wsUrl, requestGeneration, "No frames received from Pi 5")
+        }
+    }
+
+    private fun retryCloudWebSocket(wsUrl: String, requestGeneration: Long, error: String) {
+        if (!isCurrent(requestGeneration)) return
+        Log.w(TAG, "Cloud WS $wsUrl error=$error")
+        releaseCloudWebSocket()
+        playbackJob?.cancel()
+        if (retryCount >= MAX_RETRIES) {
+            _state.update {
+                it.copy(message = "Cloudflare stream failed after 5 retries. $error. Toggle Pi camera off/on to retry.")
+            }
+            return
+        }
+        retryCount++
+        _state.update { it.copy(message = "Cloudflare retry $retryCount/$MAX_RETRIES in 2 seconds…") }
+        playbackJob = scope.launch {
+            delay(2_000)
+            if (isCurrent(requestGeneration)) startCloudWebSocket(wsUrl, requestGeneration)
+        }
+    }
+
+    private fun releaseCloudWebSocket() {
+        watchdogJob?.cancel()
+        activeWebSocket?.close(1000, "Stopped")
+        activeWebSocket = null
+        synchronized(mjpegBuffer) {
+            mjpegBuffer.reset()
+        }
+        _state.update { it.copy(cloudFrame = null, isPlaying = false) }
+    }
+
+    // --- LOCAL HOTSPOT RTSP PLAYER ---
+
     private fun preparePlayer(address: PiAddress, requestGeneration: Long) {
         if (!isCurrent(requestGeneration)) return
         releasePlayer()
         try {
-            // Ultra-low latency buffer control para alisin ang streaming delay
             val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    200,  // Min buffer ms (0.2 seconds bago mag-play)
-                    1500, // Max buffer ms (1.5 seconds max memory buffer)
-                    200,  // Buffer for playback ms
-                    200   // Target buffer for playback
-                )
+                .setBufferDurationsMs(200, 1500, 200, 200)
                 .build()
 
             val player = ExoPlayer.Builder(appContext)
@@ -221,5 +491,9 @@ internal class PiCameraController(context: Context) {
     private companion object {
         const val TAG = "PiCameraController"
         const val MAX_RETRIES = 5
+        const val PREFS_NAME = "drive_pi_camera_prefs"
+        const val KEY_CLOUD_URL = "cloud_ws_url"
+        const val DEFAULT_CLOUD_WS_URL =
+            "wss://webcam-cloud-server.webcam-cloud-server.workers.dev/ws?role=receiver&token=12345678&room=drivecam"
     }
 }
