@@ -80,7 +80,18 @@ internal class PiCameraController(context: Context) {
     private fun loadSavedTarget(): String {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cloudUrl = prefs.getString(KEY_CLOUD_URL, null)
-        if (!cloudUrl.isNullOrBlank()) return cloudUrl
+        if (!cloudUrl.isNullOrBlank()) {
+            // Auto-migrate legacy room=drivecam URL to room=drivecam-ml
+            if (cloudUrl.contains("webcam-cloud-server") &&
+                cloudUrl.contains("room=drivecam") &&
+                !cloudUrl.contains("room=drivecam-ml")
+            ) {
+                val upgraded = cloudUrl.replace("room=drivecam", "room=drivecam-ml")
+                saveCloudTarget(upgraded)
+                return upgraded
+            }
+            return cloudUrl
+        }
         return PiCameraService.getPiIp(appContext)
     }
 
@@ -494,6 +505,6 @@ internal class PiCameraController(context: Context) {
         const val PREFS_NAME = "drive_pi_camera_prefs"
         const val KEY_CLOUD_URL = "cloud_ws_url"
         const val DEFAULT_CLOUD_WS_URL =
-            "wss://webcam-cloud-server.webcam-cloud-server.workers.dev/ws?role=receiver&token=12345678&room=drivecam"
+            "wss://webcam-cloud-server.webcam-cloud-server.workers.dev/ws?role=receiver&token=12345678&room=drivecam-ml"
     }
 }
