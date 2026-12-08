@@ -21,8 +21,6 @@ const MAX_DESCRIPTION = 160;
 const MAX_SHORT_TEXT = 64;
 const MAX_LABEL = 120;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Labels the on-device monitor emits for a drowsiness event. Anything else it
-// records (e.g. "Motion") is treated as a system alert.
 const DROWSINESS_TYPES = ['microsleep', 'drowsiness', 'sleep', 'fatigue', 'drowsy', 'eye', 'yawn'];
 
 type TripRow = {
@@ -108,7 +106,6 @@ function readIncident(raw: unknown): Omit<IncidentRow, 'user_id'> | null {
     };
 }
 
-/** Drowsiness detections and system alerts both notify the account owner. */
 function classifyIncident(incidentType: string): AlertCategory {
     const normalized = incidentType.toLowerCase();
     return DROWSINESS_TYPES.some((type) => normalized.includes(type)) ? 'drowsiness' : 'alert';
@@ -116,7 +113,6 @@ function classifyIncident(incidentType: string): AlertCategory {
 
 router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-        // Ownership always comes from the token, never from the payload.
         const userId = String(req.auth?.userId ?? '').trim();
         if (!userId) {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
@@ -172,8 +168,6 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
             }
         }
 
-        // Incidents can arrive after their trip was synced in an earlier batch,
-        // so accept any trip this user owns, not just the ones in this payload.
         const candidateIncidents = rawIncidents
             .map(readIncident)
             .filter((row): row is Omit<IncidentRow, 'user_id'> => row !== null);
@@ -214,8 +208,6 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
             }
         }
 
-        // Email & SMS are best-effort side effects: an outage must never fail the
-        // sync itself or interrupt the on-device detection/alert pipeline.
         let emailSentIds: string[] = [];
         try {
             emailSentIds = await dispatchEmergencyNotifications(userId);
@@ -237,11 +229,6 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
     }
 });
 
-/**
- * Picks up every drowsiness detection and system alert that has not triggered
- * an alert notification yet, sending BOTH the Brevo email and the Semaphore SMS
- * with identical incident formatting and trip context.
- */
 async function dispatchEmergencyNotifications(userId: string): Promise<string[]> {
     const emailConfigured = isEmergencyEmailConfigured();
     const smsConfigured = isEmergencySmsConfigured();
@@ -278,7 +265,6 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
         return [];
     }
 
-    // Trip context is optional: incidents raised outside a stored trip still send.
     const tripLabels = await loadTripLabels(pendingIncidents);
 
     const incidents: EmergencyIncident[] = pendingIncidents.map((row: Record<string, unknown>) => ({
@@ -293,14 +279,12 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
 
     const driverName = userRow?.full_name ?? null;
 
-    // 1. Send Emergency Email (Brevo)
     let emailSent = false;
     const recipientEmail = String(userRow?.email ?? '').trim();
     if (emailConfigured && recipientEmail) {
         emailSent = await sendEmergencyIncidentEmail(recipientEmail, driverName, incidents);
     }
 
-    // 2. Send Emergency SMS (Semaphore) to both Driver & Emergency Contact phones
     let smsSent = false;
     const smsRecipients = [
         String(userRow?.phone_number ?? '').trim(),
@@ -327,11 +311,6 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
     return notifiedIds;
 }
 
-/**
- * Resolves a short human-readable label for each incident's trip (route and
- * start date) so the alert email and SMS can show trip context when it exists.
- * Placeholder routes ("Current location → Destination") are left out.
- */
 async function loadTripLabels(
     incidents: Record<string, unknown>[]
 ): Promise> {
@@ -368,7 +347,6 @@ async function loadTripLabels(
     return labels;
 }
 
-/** Formats a timestamp as e.g. "Nov 16, 2026" in Philippine time (Asia/Manila). */
 function formatDate(value: unknown): string {
     const raw = typeof value === 'string' ? value.trim() : '';
     if (!raw) return '';
@@ -382,11 +360,6 @@ function formatDate(value: unknown): string {
     });
 }
 
-/**
- * Returns the authenticated user's trips with their incidents, newest first, so
- * the client can repopulate its local history cache on login or app startup.
- * Ownership is scoped to the token's UUID, never a client-supplied id.
- */
 router.get('/sync/history', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
         const userId = String(req.auth?.userId ?? '').trim();
