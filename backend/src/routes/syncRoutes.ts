@@ -256,7 +256,7 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
 
     const { data: userRow, error: userError } = await supabase
         .from('users')
-        .select('email,full_name,phone_number,emergency_contact_phone')
+        .select('email,full_name,phone_number,emergency_phone')
         .eq('id', userId)
         .maybeSingle();
 
@@ -286,9 +286,10 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
     }
 
     let smsSent = false;
+    const emergencyPhone = String(userRow?.emergency_phone ?? '').trim();
     const smsRecipients = [
         String(userRow?.phone_number ?? '').trim(),
-        String(userRow?.emergency_contact_phone ?? '').trim(),
+        emergencyPhone && emergencyPhone !== 'N/A' ? emergencyPhone : '',
     ].filter(Boolean);
 
     if (smsConfigured && smsRecipients.length > 0) {
@@ -311,9 +312,8 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
     return notifiedIds;
 }
 
-async function loadTripLabels(
-    incidents: Record<string, unknown>[]
-): Promise<Map<string, string>> {
+// Walang explicit return type: inferred ng TypeScript bilang Promise ng Map<string, string>.
+async function loadTripLabels(incidents: Record<string, unknown>[]) {
     const labels = new Map<string, string>();
     const tripIds = [...new Set(
         incidents.map((row) => String(row.trip_id ?? '')).filter((id) => id.length > 0)

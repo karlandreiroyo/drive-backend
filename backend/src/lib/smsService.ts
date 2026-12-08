@@ -7,52 +7,11 @@ const SEMAPHORE_API_URL = 'https://api.semaphore.co/api/v4/messages';
 const COOLDOWN_MS = 5 * 60 * 1000;
 const lastSentAt = new Map<string, number>();
 
-const HOTLINES = [
-    { label: 'National Emergency', number: '911' },
-    { label: 'Red Cross', number: '143' },
-    { label: 'PNP', number: '117' },
-    { label: 'MMDA', number: '136' },
-];
-
-const SAFETY_NOTE =
-    'Automated safety notification. If the driver confirms they are safe, no further action is needed. ' +
-    'Otherwise, please advise them to pull over and rest before continuing their trip.';
-
-function categoryLabel(category: AlertCategory | undefined): string {
-    return category === 'drowsiness' ? 'Drowsiness Alert' : 'System Alert';
-}
-
 function batchKind(incidents: EmergencyIncident[]): AlertCategory | 'mixed' {
     const hasDrowsiness = incidents.some((incident) => incident.category === 'drowsiness');
     const hasAlert = incidents.some((incident) => incident.category !== 'drowsiness');
     if (hasDrowsiness && hasAlert) return 'mixed';
     return hasDrowsiness ? 'drowsiness' : 'alert';
-}
-
-function describeIncident(incident: EmergencyIncident): { headline: string; guidance: string } {
-    const type = (incident.incidentType ?? '').trim().toLowerCase();
-
-    if (type === 'drowsiness' || incident.category === 'drowsiness') {
-        return {
-            headline: 'Possible Driver Drowsiness or Fatigue',
-            guidance:
-                'The driver showed signs of prolonged stillness or reduced alertness while on the road. Please check in on them to make sure they are awake and able to take a safe rest stop.',
-        };
-    }
-
-    if (type === 'motion') {
-        return {
-            headline: 'Abrupt or Unusual Activity During Drive',
-            guidance:
-                'A sudden or sharp shift was recorded during the trip, which may happen during hard braking, swerving, or bumpy road conditions. Please reach out to confirm the driver is safe.',
-        };
-    }
-
-    return {
-        headline: 'Unusual Driving Activity Flagged',
-        guidance:
-            'The safety monitor noticed an irregular event during the trip that may require attention. Please contact the driver when safe to verify their condition.',
-    };
 }
 
 function severityLabel(confidence: number): string {
@@ -74,7 +33,7 @@ export function isEmergencySmsConfigured(): boolean {
 }
 
 /**
- * Formats the exact same alert structure as emailService.ts for SMS delivery.
+ * Formats a concise emergency SMS alert for Semaphore delivery.
  */
 export function buildEmergencySmsText(
     driverName: string | null,
@@ -85,43 +44,22 @@ export function buildEmergencySmsText(
     const kind = batchKind(incidents);
     const kindWord = kind === 'drowsiness' ? 'Drowsiness' : kind === 'alert' ? 'System' : 'Safety';
 
-    const heading =
-        kind === 'drowsiness'
-            ? 'Drowsiness alert while driving'
-            : kind === 'alert'
-              ? 'System alert while driving'
-              : 'Safety alerts while driving';
+    const latest = incidents[incidents.length - 1];
+    const when = [latest?.date, latest?.time]
+        .map((v) => (v ?? '').trim())
+        .filter(Boolean)
+        .join(' ');
+    const trip = (latest?.tripLabel ?? '').trim();
+    const severity = severityLabel(latest?.confidence ?? 0);
 
-    const incidentBlocks = incidents.map((incident) => {
-        const when = [incident.date, incident.time]
-            .map((value) => (value ?? '').trim())
-            .filter((value) => value.length > 0)
-            .join(' at ');
-        const trip = (incident.tripLabel ?? '').trim();
-        const info = describeIncident(incident);
-        const lines = [
-            `[${categoryLabel(incident.category)}] ${info.headline} (Severity: ${severityLabel(incident.confidence)})`,
-            info.guidance,
-        ];
-        if (when) lines.push(`Detected: ${when}`);
-        if (trip) lines.push(`Trip: ${trip}`);
-        return lines.join('\n');
-    });
+    const details = [
+        `D.R.I.V.E. ${kindWord} Alert: ${name} triggered ${incidents.length} safety alert(s) (Severity: ${severity}).`,
+        when ? `Time: ${when}.` : '',
+        trip ? `Trip: ${trip}.` : '',
+        'Please contact the driver to confirm they are safe or advise them to pull over and rest. Hotlines: 911 | Red Cross 143 | PNP 117.',
+    ].filter(Boolean);
 
-    const hotlinesLine =
-        'EMERGENCY HOTLINES (PH): ' + HOTLINES.map((h) => `${h.label}: ${h.number}`).join(' | ');
-
-    return [
-        `D.R.I.V.E. ${kindWord} Alert`,
-        `${heading}. ${name} triggered a safety check while on the road. Review the details below and reach out to confirm they are safe.`,
-        '',
-        ...incidentBlocks,
-        '',
-        hotlinesLine,
-        '',
-        SAFETY_NOTE,
-        '- D.R.I.V.E. Safety Team',
-    ].join('\n');
+    return details.join(' ');
 }
 
 export async function sendEmergencyIncidentSms(
@@ -132,9 +70,10 @@ export async function sendEmergencyIncidentSms(
     const apiKey =
         process.env.SEMAPHORE_API_KEY ||
         String((env as Record<string, unknown>).semaphoreApiKey || '');
-    const senderName =
+    const senderName = (
         process.env.SEMAPHORE_SENDER_NAME ||
-        String((env as Record<string, unknown>).semaphoreSenderName || 'DRIVEAlert');
+        String((env as Record<string, unknown>).semaphoreSenderName || '')
+    ).trim();
 
     if (!apiKey || incidents.length === 0) return false;
 
@@ -187,7 +126,7 @@ export async function sendEmergencyIncidentSms(
             return false;
         }
 
-        console.log(`[emergencySms] Sent ${incidents.length} alert incident(s) to ${readyNumbers.join(', ')}`);
+        console.log(`[emergencySms] Sent ${incidents.length} alert incident(s) to ${readyNumbers.join(', ')}: ${responseText}`);
         return true;
     } catch (error) {
         console.error('[emergencySms] Semaphore request failed:', error);
