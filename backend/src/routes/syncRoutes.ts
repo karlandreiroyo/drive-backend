@@ -313,7 +313,7 @@ async function dispatchEmergencyNotifications(userId: string): Promise<string[]>
 
 async function loadTripLabels(
     incidents: Record<string, unknown>[]
-): Promise> {
+): Promise<Map<string, string>> {
     const labels = new Map<string, string>();
     const tripIds = [...new Set(
         incidents.map((row) => String(row.trip_id ?? '')).filter((id) => id.length > 0)
