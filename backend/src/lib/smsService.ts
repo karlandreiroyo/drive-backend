@@ -3,8 +3,8 @@ import type { AlertCategory, EmergencyIncident } from './emailService.js';
 
 const SEMAPHORE_API_URL = 'https://api.semaphore.co/api/v4/messages';
 
-/** At most one alert SMS per recipient in this window, matching emailService.ts */
-const COOLDOWN_MS = 5 * 60 * 1000;
+/** Cooldown per recipient: 5 seconds */
+const COOLDOWN_MS = 5 * 1000;
 const lastSentAt = new Map<string, number>();
 
 function batchKind(incidents: EmergencyIncident[]): AlertCategory | 'mixed' {
