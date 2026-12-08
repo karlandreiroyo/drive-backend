@@ -7,6 +7,10 @@ import {
     isEmergencyEmailConfigured,
     sendEmergencyIncidentEmail,
 } from '../lib/emailService.js';
+import {
+    isEmergencySmsConfigured,
+    sendEmergencyIncidentSms,
+} from '../lib/smsService.js';
 
 const router: Router = Router();
 
@@ -210,13 +214,13 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
             }
         }
 
-        // Email is a best-effort side effect: a Brevo outage must never fail the
+        // Email & SMS are best-effort side effects: an outage must never fail the
         // sync itself or interrupt the on-device detection/alert pipeline.
         let emailSentIds: string[] = [];
         try {
-            emailSentIds = await dispatchEmergencyEmail(userId);
-        } catch (emailErr: unknown) {
-            console.error('[sync] Alert email dispatch failed:', emailErr);
+            emailSentIds = await dispatchEmergencyNotifications(userId);
+        } catch (notifyErr: unknown) {
+            console.error('[sync] Alert notification dispatch failed:', notifyErr);
         }
 
         return res.json({
@@ -235,13 +239,15 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
 
 /**
  * Picks up every drowsiness detection and system alert that has not triggered
- * an email yet, so a Brevo outage (or the email cooldown) on one sync is
- * retried on the next run. Incidents are only marked as emailed when an email
- * was actually sent.
+ * an alert notification yet, sending BOTH the Brevo email and the Semaphore SMS
+ * with identical incident formatting and trip context.
  */
-async function dispatchEmergencyEmail(userId: string): Promise<string[]> {
-    if (!isEmergencyEmailConfigured()) {
-        console.warn('[sync] Brevo is not configured (BREVO_API_KEY); alert email skipped.');
+async function dispatchEmergencyNotifications(userId: string): Promise<string[]> {
+    const emailConfigured = isEmergencyEmailConfigured();
+    const smsConfigured = isEmergencySmsConfigured();
+
+    if (!emailConfigured && !smsConfigured) {
+        console.warn('[sync] Neither Brevo nor Semaphore is configured; alert notifications skipped.');
         return [];
     }
 
@@ -254,7 +260,7 @@ async function dispatchEmergencyEmail(userId: string): Promise<string[]> {
         .limit(100);
 
     if (error) {
-        console.error('[sync] Pending email lookup error:', error);
+        console.error('[sync] Pending notification lookup error:', error);
         return [];
     }
 
@@ -263,18 +269,12 @@ async function dispatchEmergencyEmail(userId: string): Promise<string[]> {
 
     const { data: userRow, error: userError } = await supabase
         .from('users')
-        .select('email,full_name')
+        .select('email,full_name,phone_number,emergency_contact_phone')
         .eq('id', userId)
         .maybeSingle();
 
     if (userError) {
         console.error('[sync] Emergency recipient lookup error:', userError);
-        return [];
-    }
-
-    const recipient = String(userRow?.email ?? '').trim();
-    if (!recipient) {
-        console.warn('[sync] No account email on file; emergency email skipped.');
         return [];
     }
 
@@ -291,31 +291,50 @@ async function dispatchEmergencyEmail(userId: string): Promise<string[]> {
         category: classifyIncident(String(row.incident_type ?? '')),
     }));
 
-    const sent = await sendEmergencyIncidentEmail(recipient, userRow?.full_name ?? null, incidents);
-    if (!sent) return [];
+    const driverName = userRow?.full_name ?? null;
 
-    const emailSentIds = pendingIncidents.map((row: Record<string, unknown>) => String(row.id));
+    // 1. Send Emergency Email (Brevo)
+    let emailSent = false;
+    const recipientEmail = String(userRow?.email ?? '').trim();
+    if (emailConfigured && recipientEmail) {
+        emailSent = await sendEmergencyIncidentEmail(recipientEmail, driverName, incidents);
+    }
+
+    // 2. Send Emergency SMS (Semaphore) to both Driver & Emergency Contact phones
+    let smsSent = false;
+    const smsRecipients = [
+        String(userRow?.phone_number ?? '').trim(),
+        String(userRow?.emergency_contact_phone ?? '').trim(),
+    ].filter(Boolean);
+
+    if (smsConfigured && smsRecipients.length > 0) {
+        smsSent = await sendEmergencyIncidentSms(smsRecipients, driverName, incidents);
+    }
+
+    if (!emailSent && !smsSent) return [];
+
+    const notifiedIds = pendingIncidents.map((row: Record<string, unknown>) => String(row.id));
     const { error: markError } = await supabase
         .from('trip_incidents')
         .update({ email_sent: true })
-        .in('id', emailSentIds);
+        .in('id', notifiedIds);
 
     if (markError) {
-        console.error('[sync] Failed to mark incidents as emailed:', markError);
+        console.error('[sync] Failed to mark incidents as notified:', markError);
         return [];
     }
 
-    return emailSentIds;
+    return notifiedIds;
 }
 
 /**
  * Resolves a short human-readable label for each incident's trip (route and
- * start date) so the alert email can show trip context when it exists.
+ * start date) so the alert email and SMS can show trip context when it exists.
  * Placeholder routes ("Current location → Destination") are left out.
  */
 async function loadTripLabels(
     incidents: Record<string, unknown>[]
-): Promise<Map<string, string>> {
+): Promise> {
     const labels = new Map<string, string>();
     const tripIds = [...new Set(
         incidents.map((row) => String(row.trip_id ?? '')).filter((id) => id.length > 0)
@@ -328,7 +347,7 @@ async function loadTripLabels(
         .in('id', tripIds);
 
     if (error) {
-        console.error('[sync] Trip lookup for alert email failed:', error);
+        console.error('[sync] Trip lookup for alert notification failed:', error);
         return labels;
     }
 

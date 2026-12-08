@@ -1,9 +1,14 @@
 package com.example.d_r_i_v_e.backend
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.telephony.SmsManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -21,12 +26,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
@@ -68,7 +77,9 @@ internal class PiCameraController(context: Context) {
     private var playbackJob: Job? = null
     private var watchdogJob: Job? = null
     private var stopJob: Job? = null
+    private var alertMonitorJob: Job? = null
     private var retryCount = 0
+    private var lastLocalSmsSentAt = 0L
 
     private fun isCloudTarget(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -107,6 +118,138 @@ internal class PiCameraController(context: Context) {
             .edit()
             .remove(KEY_CLOUD_URL)
             .apply()
+    }
+
+    private fun collectActiveAccountPhones(): Pair<String, List<String>> {
+        val user = AuthSession.user
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        val driverName = user?.fullName?.trim()?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_CACHED_DRIVER_NAME, "Driver")
+            ?: "Driver"
+
+        val livePhones = listOfNotNull(user?.phoneNumber, user?.emergencyPhone)
+            .flatMap { it.split(",") }
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        if (livePhones.isNotEmpty()) {
+            prefs.edit()
+                .putString(KEY_CACHED_DRIVER_NAME, driverName)
+                .putString(KEY_CACHED_PHONES, livePhones.joinToString(","))
+                .apply()
+            return driverName to livePhones
+        }
+
+        val cachedPhones = prefs.getString(KEY_CACHED_PHONES, "")
+            .orEmpty()
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        return driverName to cachedPhones
+    }
+
+    private fun syncSessionContactsToRelay(active: Boolean) {
+        val (driverName, phones) = collectActiveAccountPhones()
+        val userId = AuthSession.user?.id
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val json = JSONObject().apply {
+                    put("active", active)
+                    put("driverName", driverName)
+                    put("driverId", userId ?: JSONObject.NULL)
+                    put("phones", JSONArray(phones))
+                }
+                val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val req = Request.Builder()
+                    .url(SESSION_RELAY_URL)
+                    .post(body)
+                    .build()
+                wsClient.newCall(req).execute().close()
+            }.onFailure {
+                Log.w(TAG, "Offline or relay unreachable when syncing session contacts: ${it.message}")
+            }
+        }
+    }
+
+    private fun startDrowsinessFallbackMonitor(
+        isCloudMode: Boolean,
+        localAddress: PiAddress?,
+        requestGeneration: Long
+    ) {
+        alertMonitorJob?.cancel()
+        alertMonitorJob = scope.launch(Dispatchers.IO) {
+            var lastProcessedTimestamp = 0L
+            while (isCurrent(requestGeneration)) {
+                delay(2_000)
+                val statusUrl = if (isCloudMode) {
+                    ALERT_STATUS_URL
+                } else {
+                    "http://${localAddress?.ip ?: "10.42.0.1"}:5000/status"
+                }
+
+                runCatching {
+                    val req = Request.Builder().url(statusUrl).get().build()
+                    wsClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use
+                        val rawBody = resp.body?.string().orEmpty()
+                        val json = JSONObject(rawBody)
+                        val drowsy = json.optBoolean("drowsy", false)
+                        val label = json.optString("label", "Drowsiness Detected")
+                        val ts = json.optLong("timestamp", 0L)
+                        val smsSentOnline = json.optBoolean("smsSentOnline", false)
+
+                        // Trigger Android cellular SMS fallback if offline (local mode) or online SMS did not send
+                        if (drowsy && ts > lastProcessedTimestamp && (!isCloudMode || !smsSentOnline)) {
+                            lastProcessedTimestamp = ts
+                            triggerOfflineCellularSms(label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun triggerOfflineCellularSms(label: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastLocalSmsSentAt < SMS_COOLDOWN_MS) return
+
+        val hasPermission = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPermission) {
+            Log.w(TAG, "SEND_SMS permission not granted; skipping offline cellular SMS fallback.")
+            return
+        }
+
+        val (driverName, phones) = collectActiveAccountPhones()
+        if (phones.isEmpty()) return
+
+        lastLocalSmsSentAt = now
+        val message =
+            "[D.R.I.V.E. OFFLINE ALERT] Drowsiness detected for $driverName ($label). Please check on the driver immediately."
+
+        runCatching {
+            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                appContext.getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
+            }
+            for (phone in phones) {
+                val parts = smsManager.divideMessage(message)
+                smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
+                Log.i(TAG, "Offline cellular SMS sent to $phone for $driverName")
+            }
+        }.onFailure {
+            Log.e(TAG, "Offline cellular SMS failed: ${it.message}")
+        }
     }
 
     fun useCloudflarePreset() {
@@ -204,6 +347,9 @@ internal class PiCameraController(context: Context) {
         val requestGeneration = ++generation
         retryCount = 0
 
+        // Sync active account's phone numbers to Cloudflare relay & cache locally for offline fallback
+        syncSessionContactsToRelay(active = true)
+
         if (isCloudTarget(raw)) {
             piToStop = null
             saveCloudTarget(raw)
@@ -216,12 +362,22 @@ internal class PiCameraController(context: Context) {
                 )
             }
             startCloudWebSocket(raw, requestGeneration)
+            startDrowsinessFallbackMonitor(
+                isCloudMode = true,
+                localAddress = null,
+                requestGeneration = requestGeneration
+            )
             return
         }
 
         val address = configuredAddress() ?: return
         piToStop = address
         _state.update { it.copy(isRequested = true, isBusy = true, message = "Starting Pi camera/ML…") }
+        startDrowsinessFallbackMonitor(
+            isCloudMode = false,
+            localAddress = address,
+            requestGeneration = requestGeneration
+        )
         scope.launch {
             val result = PiCameraService.startML(address)
             if (!isCurrent(requestGeneration)) return@launch
@@ -247,9 +403,11 @@ internal class PiCameraController(context: Context) {
         if (closed) return null
         if (!_state.value.isRequested && stopJob?.isActive == true) return stopJob
         val requestGeneration = ++generation
+        alertMonitorJob?.cancel()
         playbackJob?.cancel()
         releaseCloudWebSocket()
         releasePlayer()
+        syncSessionContactsToRelay(active = false)
         val address = piToStop
         _state.update { it.copy(isRequested = false, isBusy = address != null) }
         if (address == null) {
@@ -356,7 +514,6 @@ internal class PiCameraController(context: Context) {
                 }
                 i++
             }
-            // Prevent unbounded memory growth if SOI/EOI markers are missing
             if (mjpegBuffer.size() > 1_000_000) {
                 mjpegBuffer.reset()
             }
@@ -504,6 +661,11 @@ internal class PiCameraController(context: Context) {
         const val MAX_RETRIES = 5
         const val PREFS_NAME = "drive_pi_camera_prefs"
         const val KEY_CLOUD_URL = "cloud_ws_url"
+        const val KEY_CACHED_DRIVER_NAME = "cached_driver_name"
+        const val KEY_CACHED_PHONES = "cached_driver_phones"
+        const val SMS_COOLDOWN_MS = 60_000L
+        const val SESSION_RELAY_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/session"
+        const val ALERT_STATUS_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/status"
         const val DEFAULT_CLOUD_WS_URL =
             "wss://webcam-cloud-server.webcam-cloud-server.workers.dev/ws?role=receiver&token=12345678&room=drivecam-ml"
     }
