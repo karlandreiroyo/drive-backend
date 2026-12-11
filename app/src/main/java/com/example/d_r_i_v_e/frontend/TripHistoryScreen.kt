@@ -88,6 +88,7 @@ fun TripHistoryScreen(
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
+    var yawnCount by remember { mutableIntStateOf(0) }
     var handledEventTimestamp by remember { mutableLongStateOf(lastEvent?.timestamp ?: 0L) }
 
     DisposableEffect(Unit) {
@@ -101,6 +102,7 @@ fun TripHistoryScreen(
         if (!isDrivingActive) {
             showAlert = false
             alertEvent = null
+            yawnCount = 0
         }
     }
 
@@ -114,7 +116,17 @@ fun TripHistoryScreen(
 
         if (event.timestamp > handledEventTimestamp) {
             handledEventTimestamp = event.timestamp
-            alertEvent = event
+            val rawLabel = event.label.trim().lowercase()
+            val isYawnOrMotion = rawLabel.contains("yawn") ||
+                    rawLabel.contains("motion") ||
+                    rawLabel.contains("head")
+            val normalizedEvent = if (isYawnOrMotion) {
+                yawnCount += 1
+                event.copy(label = "Yawn")
+            } else {
+                event
+            }
+            alertEvent = normalizedEvent
             showAlert = true
             delay(ALERT_DURATION)
             showAlert = false
@@ -176,7 +188,8 @@ fun TripHistoryScreen(
                     item {
                         CurrentSessionCard(
                             sessionStartedAt = startedAt,
-                            incidentCount = sessionIncidentCount
+                            incidentCount = sessionIncidentCount,
+                            yawnCount = yawnCount
                         )
                     }
                 }
@@ -290,6 +303,7 @@ fun TripHistoryScreen(
             alertEvent?.let { event ->
                 TripHistoryAlertBanner(
                     event = event,
+                    yawnCount = yawnCount,
                     onDismiss = {
                         showAlert = false
                     }
@@ -302,8 +316,18 @@ fun TripHistoryScreen(
 @Composable
 private fun TripHistoryAlertBanner(
     event: DetectionEvent,
+    yawnCount: Int,
     onDismiss: () -> Unit
 ) {
+    val isYawn = event.label.trim().lowercase().contains("yawn")
+    val subtext = if (isYawn && yawnCount >= 2) {
+        "You are fatigued, you need to rest soon"
+    } else if (isYawn) {
+        "Frequent yawning observed (Yawn #$yawnCount)"
+    } else {
+        "High-priority safety alert"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -332,15 +356,16 @@ private fun TripHistoryAlertBanner(
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "${event.label} detected",
+                text = if (isYawn) "Yawn detected" else "${event.label} detected",
                 color = Color(0xFFFF8A8A),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "High-priority safety alert",
-                color = Color.White.copy(alpha = 0.65f),
-                fontSize = 11.sp
+                text = subtext,
+                color = if (isYawn && yawnCount >= 2) Color(0xFFFFD54F) else Color.White.copy(alpha = 0.65f),
+                fontSize = 11.sp,
+                fontWeight = if (isYawn && yawnCount >= 2) FontWeight.SemiBold else FontWeight.Normal
             )
         }
     }
@@ -349,7 +374,8 @@ private fun TripHistoryAlertBanner(
 @Composable
 private fun CurrentSessionCard(
     sessionStartedAt: Long,
-    incidentCount: Int
+    incidentCount: Int,
+    yawnCount: Int = 0
 ) {
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(sessionStartedAt) {
@@ -406,6 +432,33 @@ private fun CurrentSessionCard(
                 modifier = Modifier.weight(1f)
             )
             IncidentBadge(count = incidentCount)
+        }
+
+        if (yawnCount >= 2) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF5C1A1A))
+                    .border(1.dp, Color(0xFFFF6B6B), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = Color(0xFFFFB74D),
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "You are fatigued, you need to rest soon ($yawnCount yawns detected)",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -472,6 +525,12 @@ private fun TripCard(
 ) {
     var expanded by remember { mutableStateOf(false) }
     val hasIncidents = trip.incidents.isNotEmpty()
+    val tripYawnCount = remember(trip.incidents) {
+        trip.incidents.count { incident ->
+            val combined = "${incident.type} ${incident.description}".lowercase(Locale.US)
+            combined.contains("yawn") || combined.contains("motion") || combined.contains("head")
+        }
+    }
     val displayDuration = if (trip.totalDuration.isNotBlank() && trip.totalDuration != "Duration unavailable") {
         trip.totalDuration
     } else {
@@ -540,6 +599,33 @@ private fun TripCard(
                 color = Color.White.copy(alpha = 0.6f),
                 fontSize = 13.sp
             )
+        }
+
+        if (tripYawnCount >= 2) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF5C1A1A))
+                    .border(1.dp, Color(0xFFFF6B6B), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = Color(0xFFFFB74D),
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "You are fatigued, you need to rest soon ($tripYawnCount yawns detected)",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         if (expanded && hasIncidents) {
@@ -713,20 +799,20 @@ private fun friendlyIncidentName(rawType: String): String {
     val normalized = rawType.lowercase(Locale.US)
     return when {
         normalized.isBlank() -> "Safety Alert"
+        normalized.contains("yawn") ||
+                normalized.contains("motion") ||
+                normalized.contains("movement") ||
+                normalized.contains("head") ||
+                normalized.contains("nod") -> "Yawn Detected"
         normalized.contains("microsleep") ||
                 normalized.contains("eye") ||
                 normalized.contains("blink") -> "Microsleep Detected"
         normalized.contains("drows") ||
                 normalized.contains("sleep") ||
-                normalized.contains("fatigue") ||
-                normalized.contains("yawn") -> "Drowsiness Alert"
-        normalized.contains("nod") ||
-                normalized.contains("head") ||
-                normalized.contains("distract") ||
+                normalized.contains("fatigue") -> "Drowsiness Alert"
+        normalized.contains("distract") ||
                 normalized.contains("gaze") ||
-                normalized.contains("phone") ||
-                normalized.contains("motion") ||
-                normalized.contains("movement") -> "Head Nod / Distraction"
+                normalized.contains("phone") -> "Driver Distraction"
         else -> rawType.trim().ifBlank { "Safety Alert" }
     }
 }
