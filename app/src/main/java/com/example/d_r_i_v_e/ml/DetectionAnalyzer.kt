@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class DetectionAnalyzer(
     private val monitor: DriverMonitor,
-    private val minFrameIntervalMs: Long = 250,
-    private val alertCooldownMs: Long = 4_000,
+    private val minFrameIntervalMs: Long = 100L,
+    private val alertCooldownMs: Long = 2_500L,
     private val onEvent: (DetectionResult) -> Unit,
     private val onFrame: (DriverMonitorFrame) -> Unit = {}
 ) : ImageAnalysis.Analyzer {
@@ -25,11 +25,14 @@ class DetectionAnalyzer(
     private val lastAlertAt = AtomicLong(0)
 
     override fun analyze(image: ImageProxy) {
-        try {
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastAnalyzedAt.get() < minFrameIntervalMs) return
-            lastAnalyzedAt.set(now)
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAnalyzedAt.get() < minFrameIntervalMs) {
+            image.close()
+            return
+        }
+        lastAnalyzedAt.set(now)
 
+        try {
             val update = monitor.analyze(image)
             update.frame?.let(onFrame)
             val event = update.event ?: return
@@ -39,8 +42,6 @@ class DetectionAnalyzer(
             onEvent(event)
         } catch (t: Throwable) {
             Log.w(TAG, "Frame analysis failed", t)
-        } finally {
-            image.close()
         }
     }
 
