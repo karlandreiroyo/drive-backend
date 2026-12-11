@@ -82,6 +82,8 @@ fun LiveFeedScreen(
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
+    var yawnCount by remember { mutableIntStateOf(0) }
+    var showFatigueWarning by remember { mutableStateOf(false) }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -114,12 +116,34 @@ fun LiveFeedScreen(
         }
     }
 
+    LaunchedEffect(isDrivingActive) {
+        if (!isDrivingActive) {
+            yawnCount = 0
+            showFatigueWarning = false
+        }
+    }
+
     LaunchedEffect(lastEvent, isDrivingActive) {
         if (!isDrivingActive || lastEvent == null) {
             showAlert = false
             alertEvent = null
         } else {
-            alertEvent = lastEvent
+            val rawLabel = lastEvent!!.label.trim().lowercase()
+            val isYawnOrMotion = rawLabel.contains("yawn") || rawLabel.contains("motion") || rawLabel.contains("head")
+            val normalizedEvent = if (isYawnOrMotion) {
+                lastEvent!!.copy(label = "Yawn")
+            } else {
+                lastEvent!!
+            }
+
+            if (isYawnOrMotion) {
+                yawnCount += 1
+                if (yawnCount >= 2) {
+                    showFatigueWarning = true
+                }
+            }
+
+            alertEvent = normalizedEvent
             showAlert = true
             delay(3_000)
             showAlert = false
@@ -178,7 +202,6 @@ fun LiveFeedScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         if (pi.enabled.value) {
-                            // Kapag naka-on ang Pi Camera, ito ang kusang magsisilbing main preview sa buong box
                             PiCameraMainPreview(
                                 handle = pi,
                                 modifier = Modifier.fillMaxSize()
@@ -189,7 +212,6 @@ fun LiveFeedScreen(
                                     .padding(8.dp)
                             )
                         } else if (isDrivingActive && hasCameraPermission) {
-                            // Kapag naka-off ang Pi Camera, phone camera ang gagamitin
                             CameraPreview(
                                 onSurfaceChanged = onPreviewSurfaceChanged,
                                 modifier = Modifier.fillMaxSize()
@@ -259,6 +281,34 @@ fun LiveFeedScreen(
                         )
                     }
 
+                    // Fatigue Warning Banner (kapag 2 or 3+ yawns na ang na-detect)
+                    if (isDrivingActive && showFatigueWarning) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF5C1A1A))
+                                .border(1.dp, Color(0xFFFF6B6B), RoundedCornerShape(10.dp))
+                                .padding(vertical = 7.dp, horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFFFB74D),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "You are fatigued, you need to rest soon ($yawnCount yawns detected)",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
                     // Status Banner
                     LiveStatusBanner(
                         detectionViewModel = detectionViewModel,
@@ -312,6 +362,7 @@ fun LiveFeedScreen(
                         onClick = {
                             if (isDrivingActive) {
                                 showAlert = false
+                                showFatigueWarning = false
                                 detectionViewModel.finishSession { message ->
                                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                 }
@@ -390,6 +441,7 @@ fun LiveFeedScreen(
             alertEvent?.let { event ->
                 DetectionAlertBanner(
                     event = event,
+                    yawnCount = yawnCount,
                     logStatus = logStatus
                 )
             }
@@ -563,8 +615,16 @@ private fun LiveTripDurationFooter(
 @Composable
 private fun DetectionAlertBanner(
     event: DetectionEvent,
+    yawnCount: Int,
     logStatus: LocalLogStatus
 ) {
+    val isYawn = event.label.trim().lowercase().contains("yawn")
+    val subtext = if (isYawn && yawnCount >= 2) {
+        "You are fatigued, you need to rest soon"
+    } else {
+        getFriendlyAlertLabel(event.label, event.confidence, yawnCount)
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -592,15 +652,16 @@ private fun DetectionAlertBanner(
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "${event.label} detected",
+                text = if (isYawn) "Yawn detected" else "${event.label} detected",
                 color = Color(0xFFFF8A8A),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = getFriendlyAlertLabel(event.label, event.confidence),
-                color = Color.White.copy(alpha = 0.65f),
-                fontSize = 11.sp
+                text = subtext,
+                color = if (isYawn && yawnCount >= 2) Color(0xFFFFD54F) else Color.White.copy(alpha = 0.65f),
+                fontSize = 11.sp,
+                fontWeight = if (isYawn && yawnCount >= 2) FontWeight.SemiBold else FontWeight.Normal
             )
         }
         Text(
@@ -685,10 +746,14 @@ internal fun formatTripDuration(totalSeconds: Long): String {
     }
 }
 
-private fun getFriendlyAlertLabel(incidentType: String, confidence: Float): String {
+private fun getFriendlyAlertLabel(incidentType: String, confidence: Float, yawnCount: Int = 0): String {
     val type = incidentType.trim().lowercase()
 
     return when {
+        type.contains("yawn") -> {
+            if (yawnCount >= 2) "You are fatigued, you need to rest soon"
+            else "Frequent yawning observed (Yawn #$yawnCount)"
+        }
         type.contains("drowsiness") || type.contains("eyes") -> {
             if (confidence >= 0.7f) "Microsleep detected"
             else if (confidence >= 0.4f) "Signs of fatigue observed"

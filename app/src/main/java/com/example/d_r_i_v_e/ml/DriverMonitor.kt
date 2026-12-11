@@ -19,8 +19,8 @@ data class DriverMonitorFrame(
 )
 
 /**
- * What one analyzed frame produced: current metrics plus at most one
- * threshold-crossing event.
+- What one analyzed frame produced: current metrics plus at most one
+- threshold-crossing event.
  */
 data class MonitorUpdate(
     val frame: DriverMonitorFrame? = null,
@@ -43,6 +43,7 @@ class HeuristicDriverMonitor(
     private var lastEventAtMs = 0L
     private var lastBlinkAtMs = 0L
     private var stillSinceMs = -1L
+    private var yawnCount = 0
 
     private val samples = ArrayDeque<Sample>()
     private val blinkTimes = ArrayDeque<Long>()
@@ -124,11 +125,13 @@ class HeuristicDriverMonitor(
         if (drowsy && now - lastEventAtMs >= DROWSY_EVENT_COOLDOWN_MS) {
             lastEventAtMs = now
             event = DetectionResult("Drowsiness", drowsinessConfidence)
-        } else if (motion >= MOTION_EVENT_THRESHOLD &&
-            now - lastEventAtMs >= MOTION_EVENT_COOLDOWN_MS
+        } else if (motion >= YAWN_EVENT_THRESHOLD &&
+            now - lastEventAtMs >= YAWN_EVENT_COOLDOWN_MS
         ) {
             lastEventAtMs = now
-            event = DetectionResult("Motion", (motion / 0.25f).coerceIn(0f, 1f))
+            yawnCount += 1
+            val yawnConfidence = (motion / 0.25f).coerceIn(0.55f, 0.96f)
+            event = DetectionResult("Yawn", yawnConfidence)
         }
 
         val pose = headPose(luma)
@@ -144,6 +147,13 @@ class HeuristicDriverMonitor(
             ),
             event = event
         )
+    }
+
+    override fun close() {
+        yawnCount = 0
+        previousLuma = null
+        samples.clear()
+        blinkTimes.clear()
     }
 
     private fun recentBaseline(now: Long): Float {
@@ -230,8 +240,8 @@ class HeuristicDriverMonitor(
         const val DROWSY_STILL_MS = 5_000L
         const val CLOSURE_WINDOW_MS = 1_500L
 
-        const val MOTION_EVENT_THRESHOLD = 0.10f
-        const val MOTION_EVENT_COOLDOWN_MS = 5_000L
+        const val YAWN_EVENT_THRESHOLD = 0.10f
+        const val YAWN_EVENT_COOLDOWN_MS = 5_000L
 
         // 3 segundo na cooldown bago muling mag-detect
         const val DROWSY_EVENT_COOLDOWN_MS = 3_000L
