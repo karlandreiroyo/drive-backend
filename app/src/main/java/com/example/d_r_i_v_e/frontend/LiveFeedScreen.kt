@@ -96,6 +96,30 @@ fun LiveFeedScreen(
             cloudflareDrowsyActive = false
             return@LaunchedEffect
         }
+
+        val sessionOpenTime = System.currentTimeMillis()
+
+        // 1. I-clear muna ang anumang lumang drowsy=true sa Cloudflare relay pagka-open ng camera
+        withContext(Dispatchers.IO) {
+            try {
+                val clearConn = (URL("https://drive-app-relay.webcam-cloud-server.workers.dev/update")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                    connectTimeout = 2000
+                    readTimeout = 2000
+                }
+                val clearPayload = """{"drowsy":false,"label":"Alert","confidence":1,"timestamp":$sessionOpenTime}"""
+                clearConn.outputStream.use { it.write(clearPayload.toByteArray(Charsets.UTF_8)) }
+                clearConn.responseCode
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. Hintayin munang mag-load nang tuluyan ang video stream bago mag-check ng alert
+        delay(3_000L)
+
         val relayEndpoints = listOf(
             "https://drive-app-relay.webcam-cloud-server.workers.dev/status",
             "https://drive-app-relay.webcam-cloud-server.workers.dev/"
@@ -115,8 +139,11 @@ fun LiveFeedScreen(
                             val body = conn.inputStream.bufferedReader().use { it.readText() }
                             if (body.trim().startsWith("{")) {
                                 val json = JSONObject(body)
-                                detected = json.optBoolean("drowsy", false) ||
+                                val alertTimestamp = json.optLong("timestamp", 0L)
+                                val isFreshAlert = alertTimestamp == 0L || alertTimestamp >= sessionOpenTime
+                                val rawDrowsy = json.optBoolean("drowsy", false) ||
                                         json.optBoolean("drowsyActive", false)
+                                detected = rawDrowsy && isFreshAlert
                                 val lbl = json.optString("label", "")
                                 if (lbl.isNotBlank() && !lbl.equals("Alert", ignoreCase = true)) {
                                     labelText = lbl
