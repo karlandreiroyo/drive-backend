@@ -3,11 +3,16 @@ package com.example.d_r_i_v_e.frontend
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.camera.core.Preview
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -42,7 +47,7 @@ import com.example.d_r_i_v_e.backend.routes.DrivingSessionState
 import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import com.example.d_r_i_v_e.backend.routes.HardwareStatusViewModel
 import com.example.d_r_i_v_e.backend.routes.LocalLogStatus
-import com.example.d_r_i_v_e.backend.routes.ReportViewModel
+
 import com.example.d_r_i_v_e.backend.routes.TripHistoryViewModel
 import kotlinx.coroutines.delay
 
@@ -191,8 +196,7 @@ fun AppNavigation() {
     val authViewModel: AuthViewModel = viewModel()
     val signUpState by authViewModel.signUpState.collectAsState()
 
-    val reportViewModel: ReportViewModel = viewModel()
-    val reportState by reportViewModel.state.collectAsState()
+
 
     fun clearSession() {
         detectionViewModel.resetSession()
@@ -228,11 +232,20 @@ fun AppNavigation() {
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        when (currentScreen) {
-            "onboarding" -> OnboardingScreen(
-                onFinished = { navigateTo("auth") },
-                onLoginClick = { navigateTo("auth") }
-            )
+        AnimatedContent(
+            targetState = currentScreen,
+            transitionSpec = {
+                (fadeIn(animationSpec = tween(250)) + slideInHorizontally(animationSpec = tween(250)) { width -> width / 4 }) togetherWith
+                        (fadeOut(animationSpec = tween(250)) + slideOutHorizontally(animationSpec = tween(250)) { width -> -width / 4 })
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "screenTransition"
+        ) { screen ->
+            when (screen) {
+                "onboarding" -> OnboardingScreen(
+                    onFinished = { navigateTo("auth") },
+                    onLoginClick = { navigateTo("auth") }
+                )
 
             "auth" -> AuthScreen(
                 onSignUpClick = { navigateTo("signUp") },
@@ -607,24 +620,43 @@ fun AppNavigation() {
             }
 
             "helpSupport" -> HelpSupportScreen(
-                reportState = reportState,
                 onBackClick = { goBack() },
-                onSubmitReport = { subject, description ->
-                    val userId = AuthSession.user?.id?.toLongOrNull()
-                    if (userId == null) {
-                        Toast.makeText(context, "Please log in again to submit a report.", Toast.LENGTH_SHORT).show()
-                    } else {
-                        reportViewModel.submit(userId, subject, description)
-                    }
-                },
-                onReportReset = { reportViewModel.reset() },
                 onContactSupportClick = { navigateTo("contactSupport") },
-                onFaqClick = { },
+                onFaqClick = { navigateTo("faq") },
                 onReportIncidentClick = { navigateTo("reportIncident") },
                 onSuggestFeatureClick = { navigateTo("suggestFeature") },
                 onWhatSystemDetectsClick = { navigateTo("whatSystemDetects") },
-                onCameraPrivacyPolicyClick = { },
-                onPrivacyPolicyClick = { },
+                onCameraClick = { navigateTo("liveFeed") },
+                onPrivacyPolicyClick = { navigateTo("privacyPolicy") },
+                onTermsConditionsClick = { navigateTo("termsConditions") },
+                onTabDashboardClick = { navigateTo("dashboard") },
+                onTabCameraClick = { navigateTo("liveFeed") },
+                onTabMapClick = { navigateTo("tripHistory") },
+                onTabSettingsClick = { navigateTo("settings") }
+            )
+
+            "faq" -> FaqScreen(
+                onBackClick = { goBack() },
+                onTabDashboardClick = { navigateTo("dashboard") },
+                onTabCameraClick = { navigateTo("liveFeed") },
+                onTabMapClick = { navigateTo("tripHistory") },
+                onTabSettingsClick = { navigateTo("settings") }
+            )
+
+            "privacyPolicy" -> LegalInfoScreen(
+                title = "Privacy Policy",
+                body = PRIVACY_POLICY_TEXT,
+                onBackClick = { goBack() },
+                onTabDashboardClick = { navigateTo("dashboard") },
+                onTabCameraClick = { navigateTo("liveFeed") },
+                onTabMapClick = { navigateTo("tripHistory") },
+                onTabSettingsClick = { navigateTo("settings") }
+            )
+
+            "termsConditions" -> LegalInfoScreen(
+                title = "Terms & Conditions",
+                body = TERMS_AND_CONDITIONS_TEXT,
+                onBackClick = { goBack() },
                 onTabDashboardClick = { navigateTo("dashboard") },
                 onTabCameraClick = { navigateTo("liveFeed") },
                 onTabMapClick = { navigateTo("tripHistory") },
@@ -664,6 +696,7 @@ fun AppNavigation() {
             "whatSystemDetects" -> WhatSystemDetectsScreen(
                 onBackClick = { goBack() }
             )
+          }
         }
 
         // Global Alert Banner para sa ibang tab. Hindi ito ipinapakita sa liveFeed at tripHistory

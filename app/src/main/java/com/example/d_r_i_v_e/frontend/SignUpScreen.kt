@@ -170,6 +170,49 @@ private fun FormPlaceholder(text: String) {
     Text(text, color = Color.White.copy(alpha = 0.4f))
 }
 
+
+
+@Composable
+private fun LegalDocumentDialog(
+    title: String,
+    body: String,
+    onDismiss: () -> Unit,
+    onConfirmRead: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(text = title, fontWeight = FontWeight.Bold, color = Color.White)
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = body,
+                    color = Color.White.copy(alpha = 0.9f),
+                    fontSize = 13.sp
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirmRead) {
+                Text("I have read this", color = Color(0xFF6C7BFF), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = Color.White.copy(alpha = 0.7f))
+            }
+        },
+        containerColor = Color(0xFF2C2C2E),
+        titleContentColor = Color.White,
+        textContentColor = Color.White
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SignUpScreen(
@@ -202,6 +245,11 @@ fun SignUpScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var confirmPasswordVisible by remember { mutableStateOf(false) }
     var expandedVehicleMenu by remember { mutableStateOf(false) }
+    var acceptedLegal by remember { mutableStateOf(false) }
+    var hasReadPrivacyPolicy by remember { mutableStateOf(false) }
+    var hasReadTerms by remember { mutableStateOf(false) }
+    var showPrivacyPolicy by remember { mutableStateOf(false) }
+    var showTerms by remember { mutableStateOf(false) }
 
     val vehicleOptions = listOf("Sedan", "SUV", "AUV", "Hatchback", "Pickup", "Van", "Ape / Tricycle")
 
@@ -521,6 +569,55 @@ fun SignUpScreen(
             )
             FieldError(confirmPasswordError != null, confirmPasswordError)
 
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Checkbox(
+                    checked = acceptedLegal,
+                    onCheckedChange = { acceptedLegal = it },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = Color(0xFF6C7BFF),
+                        uncheckedColor = Color.White.copy(alpha = 0.6f),
+                        checkmarkColor = Color.White
+                    )
+                )
+                Column(
+                    modifier = Modifier
+                        .padding(top = 12.dp)
+                        .fillMaxWidth()
+                ) {
+                    Text(
+                        text = "I have read and agree to the",
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 13.sp
+                    )
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Privacy Policy",
+                            color = Color(0xFF6C7BFF),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { showPrivacyPolicy = true }
+                        )
+                        Text(
+                            text = " and ",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "Terms & Conditions",
+                            color = Color(0xFF6C7BFF),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { showTerms = true }
+                        )
+                    }
+                }
+            }
+
             // API Error Message Display
             val apiErrorMessage = when (signUpState) {
                 is SignUpState.Error -> signUpState.message
@@ -563,7 +660,7 @@ fun SignUpScreen(
                             plateNumberError != null || passwordError != null ||
                             confirmPasswordError != null
 
-                    if (!hasError) {
+                    if (!hasError && acceptedLegal) {
                         onSignUpClick(
                             fullName.trim(),
                             email.trim(),
@@ -576,7 +673,7 @@ fun SignUpScreen(
                         )
                     }
                 },
-                enabled = signUpState !is SignUpState.Loading,
+                enabled = acceptedLegal && signUpState !is SignUpState.Loading,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp),
@@ -625,5 +722,35 @@ fun SignUpScreen(
                 )
             }
         }
+    }
+
+    if (showPrivacyPolicy) {
+        LegalDocumentDialog(
+            title = "Privacy Policy",
+            body = PRIVACY_POLICY_TEXT,
+            onDismiss = { showPrivacyPolicy = false },
+            onConfirmRead = {
+                hasReadPrivacyPolicy = true
+                showPrivacyPolicy = false
+                if (hasReadTerms) {
+                    acceptedLegal = true
+                }
+            }
+        )
+    }
+
+    if (showTerms) {
+        LegalDocumentDialog(
+            title = "Terms & Conditions",
+            body = TERMS_AND_CONDITIONS_TEXT,
+            onDismiss = { showTerms = false },
+            onConfirmRead = {
+                hasReadTerms = true
+                showTerms = false
+                if (hasReadPrivacyPolicy) {
+                    acceptedLegal = true
+                }
+            }
+        )
     }
 }
