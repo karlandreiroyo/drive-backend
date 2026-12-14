@@ -1,6 +1,6 @@
 /*
- * ESP32 Drowsiness Alert Controller
- * Safe Factory Defaults on Boot + Brownout Protection + Local HTTP + Cloudflare Relay + WiFiMulti
+- ESP32 Drowsiness Alert Controller
+- Safe Factory Defaults on Boot + Brownout Protection + Local HTTP + Cloudflare Relay + WiFiMulti
  */
 
 #include <WiFi.h>
@@ -51,6 +51,8 @@ int buzzerTone = DEFAULT_BUZZER_TONE;
 const unsigned long PULSE_ON_MS = 500;
 const unsigned long PULSE_OFF_MS = 300;
 const unsigned long FAILSAFE_TIMEOUT_MS = 5000;
+const unsigned long CLOUD_STALE_TIMEOUT_MS = 6000;
+const unsigned long BOOT_GRACE_MS = 3000;
 const unsigned long WIFI_RETRY_MS = 5000;
 const unsigned long TEST_DURATION_MS = 2500;
 const unsigned int MAX_LINE_LEN = 120;
@@ -62,11 +64,13 @@ bool lastCloudDrowsy = false;
 bool lastCloudTest = false;
 bool localTestActive = false;
 unsigned long localTestUntil = 0;
+unsigned long lastCloudAlertSeenAt = 0;
 
 bool pulseOn = false;
 bool readyAnnounced = false;
 bool wifiWasConnected = false;
 
+unsigned long bootFinishedAt = 0;
 unsigned long lastPulseChange = 0;
 unsigned long lastCommandTime = 0;
 unsigned long lastWifiRetry = 0;
@@ -134,6 +138,10 @@ void broadcast(const String &msg) {
 // ---------- Alert Control ----------
 
 void startAlert(bool fromSerial) {
+  if (millis() < bootFinishedAt) {
+    return;
+  }
+
   if (fromSerial) {
     lastCommandTime = millis();
   }
@@ -151,26 +159,24 @@ void startAlert(bool fromSerial) {
 }
 
 void stopAlert() {
-  if (alertActive) {
-    alertActive = false;
-    pulseOn = false;
+  alertActive = false;
+  pulseOn = false;
+  lastCloudDrowsy = false;
+  lastCloudTest = false;
+  localTestActive = false;
 
-    if (!localTestActive && !lastCloudTest) {
-      setOutputs(false);
-      setLEDs(false);
-    }
-    broadcast("ALERT_OFF");
-  } else if (!localTestActive && !lastCloudTest) {
-    setOutputs(false);
-    setLEDs(false);
-  }
+  setOutputs(false);
+  setLEDs(false);
+  broadcast("ALERT_OFF");
 }
 
 void failSafeStop(const char *reason) {
   alertActive = false;
   pulseOn = false;
+  lastCloudDrowsy = false;
+  lastCloudTest = false;
 
-  if (!localTestActive && !lastCloudTest) {
+  if (!localTestActive) {
     setOutputs(false);
     setLEDs(false);
   }
@@ -302,7 +308,7 @@ void handleNotFound() {
 // ---------- Cloudflare Relay Poll ----------
 
 void pollCloudflareRelay() {
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED || millis() < bootFinishedAt) return;
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -341,21 +347,27 @@ void pollCloudflareRelay() {
         }
 
         bool cloudDrowsy = doc["drowsy"] | false;
-        if (cloudDrowsy && !lastCloudDrowsy) {
-          Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
-          startAlert(false);
-        } else if (!cloudDrowsy && lastCloudDrowsy) {
+        if (cloudDrowsy) {
+          lastCloudAlertSeenAt = millis();
+          if (!lastCloudDrowsy) {
+            Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
+            startAlert(false);
+          }
+        } else if (lastCloudDrowsy) {
           Serial.println("--> CLOUD RELAY: Drowsy = FALSE (Clearing alert)");
           stopAlert();
         }
         lastCloudDrowsy = cloudDrowsy;
 
         bool cloudTest = doc["testAlert"] | false;
-        if (cloudTest && !lastCloudTest) {
-          Serial.println("--> CLOUD RELAY: Test Alert = TRUE");
-          setOutputs(true);
-          setLEDs(true);
-        } else if (!cloudTest && lastCloudTest) {
+        if (cloudTest) {
+          lastCloudAlertSeenAt = millis();
+          if (!lastCloudTest) {
+            Serial.println("--> CLOUD RELAY: Test Alert = TRUE");
+            setOutputs(true);
+            setLEDs(true);
+          }
+        } else if (lastCloudTest) {
           Serial.println("--> CLOUD RELAY: Test Alert = FALSE");
           if (!alertActive && !localTestActive) {
             setOutputs(false);
@@ -479,6 +491,7 @@ void setup() {
 
   server.begin();
 
+  bootFinishedAt = millis() + BOOT_GRACE_MS;
   lastCommandTime = millis();
   broadcast("READY");
 
@@ -518,6 +531,7 @@ void loop() {
   wifiWasConnected = connected;
 
   if (connected &&
+      now >= bootFinishedAt &&
       now - lastCloudPoll >= CLOUD_POLL_INTERVAL_MS) {
     lastCloudPoll = now;
     pollCloudflareRelay();
@@ -530,6 +544,13 @@ void loop() {
       setLEDs(false);
     }
     Serial.println("--> TEST_ALERT_OFF");
+  }
+
+  if ((alertActive || lastCloudTest) && !localTestActive &&
+      lastCloudAlertSeenAt > 0 &&
+      now - lastCloudAlertSeenAt >= CLOUD_STALE_TIMEOUT_MS &&
+      !alertFromSerial) {
+    stopAlert();
   }
 
   if (alertActive && !localTestActive && !lastCloudTest) {
