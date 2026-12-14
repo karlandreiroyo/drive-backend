@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong
 private const val TAG = "DrivingSessionMonitor"
 private const val ANALYSIS_INTERVAL_MS = 140L // ~7 FPS para hindi mag-overheat/lag kahit matagal ang biyahe
 private const val HARDWARE_PING_INTERVAL_MS = 250L
+private const val CAMERA_STARTUP_GRACE_MS = 2_500L
 
 @Composable
 fun DrivingSessionMonitor(
@@ -54,26 +55,34 @@ fun DrivingSessionMonitor(
     val lifecycleOwner = LocalLifecycleOwner.current
     val sessionState by detectionViewModel.sessionState.collectAsState()
     val isActive = sessionState == DrivingSessionState.Active
-    val lastEvent by detectionViewModel.lastEvent.collectAsState()
 
     val localAlertManager = if (isActive) rememberLocalAlertManager() else null
     val alertScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     val lastHardwareSignalAt = remember { AtomicLong(0L) }
+    val sessionReadyAt = remember { AtomicLong(0L) }
 
     DisposableEffect(isActive, alertController) {
         if (isActive) {
+            sessionReadyAt.set(SystemClock.elapsedRealtime() + CAMERA_STARTUP_GRACE_MS)
             alertController.reset()
-            onDispose { alertController.forceStop(alertScope) }
+            onDispose {
+                sessionReadyAt.set(0L)
+                alertController.forceStop(alertScope)
+            }
         } else {
+            sessionReadyAt.set(0L)
             onDispose { }
         }
     }
 
     val handleEvent: (DetectionResult) -> Unit = { result ->
         if (detectionViewModel.sessionState.value == DrivingSessionState.Active) {
-            runCatching {
-                localAlertManager?.triggerDetectionAlert(result.label, result.confidence)
-            }.onFailure { Log.w(TAG, "Local audio alert failed: ${it.message}") }
+            val gracePassed = SystemClock.elapsedRealtime() >= sessionReadyAt.get()
+            if (gracePassed) {
+                runCatching {
+                    localAlertManager?.triggerDetectionAlert(result.label, result.confidence)
+                }.onFailure { Log.w(TAG, "Local audio alert failed: ${it.message}") }
+            }
             detectionViewModel.onDetection(result)
         }
     }
@@ -82,7 +91,8 @@ fun DrivingSessionMonitor(
     val handleFrame: (DriverMonitorFrame) -> Unit = { frame ->
         detectionViewModel.onMonitorFrame(frame)
         if (detectionViewModel.sessionState.value == DrivingSessionState.Active) {
-            val isAlertTriggered = frame.drowsy || (lastEvent != null)
+            val gracePassed = SystemClock.elapsedRealtime() >= sessionReadyAt.get()
+            val isAlertTriggered = gracePassed && frame.drowsy
             val now = SystemClock.elapsedRealtime()
             val prev = lastHardwareSignalAt.get()
             if (isAlertTriggered || now - prev >= HARDWARE_PING_INTERVAL_MS) {

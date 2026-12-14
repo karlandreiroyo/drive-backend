@@ -47,7 +47,6 @@ import com.example.d_r_i_v_e.backend.routes.DrivingSessionState
 import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import com.example.d_r_i_v_e.backend.routes.HardwareStatusViewModel
 import com.example.d_r_i_v_e.backend.routes.LocalLogStatus
-
 import com.example.d_r_i_v_e.backend.routes.TripHistoryViewModel
 import kotlinx.coroutines.delay
 
@@ -98,15 +97,25 @@ fun AppNavigation() {
     fun navigateTo(screen: String) {
         if (screen == screenHistory.last()) return
         screenHistory = if (screen in mainTabScreens) listOf(screen) else screenHistory + screen
+        if (screen == "tripHistory" || screen == "archive") {
+            tripHistoryViewModel.refresh()
+        }
     }
 
     fun resetTo(screen: String) {
         screenHistory = listOf(screen)
+        if (screen == "tripHistory" || screen == "archive") {
+            tripHistoryViewModel.refresh()
+        }
     }
 
     fun goBack() {
         if (screenHistory.size > 1) {
+            val previous = screenHistory[screenHistory.size - 2]
             screenHistory = screenHistory.dropLast(1)
+            if (previous == "tripHistory" || previous == "archive") {
+                tripHistoryViewModel.refresh()
+            }
         }
     }
 
@@ -143,13 +152,19 @@ fun AppNavigation() {
     val lastEvent by detectionViewModel.lastEvent.collectAsState()
     val logStatus by detectionViewModel.logStatus.collectAsState()
 
+    var wasDrivingActive by remember { mutableStateOf(isDrivingActive) }
+    LaunchedEffect(isDrivingActive) {
+        if (wasDrivingActive && !isDrivingActive) {
+            tripHistoryViewModel.refresh()
+        }
+        wasDrivingActive = isDrivingActive
+    }
+
     var showGlobalAlert by remember { mutableStateOf(false) }
     var globalAlertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var lastGlobalHiddenAt by remember { mutableLongStateOf(0L) }
 
     // 1) Taga-trigger. Kapag walang event o tapos na ang session, laging itinatago ang banner.
-    //    (Dati, `lastEvent ?: return` ang lumalabas agad bago maitago ang banner, kaya
-    //    nanatili itong nakikita pagkatapos ng session.)
     LaunchedEffect(lastEvent, isDrivingActive) {
         val event = lastEvent
         if (!isDrivingActive || event == null) {
@@ -195,8 +210,6 @@ fun AppNavigation() {
 
     val authViewModel: AuthViewModel = viewModel()
     val signUpState by authViewModel.signUpState.collectAsState()
-
-
 
     fun clearSession() {
         detectionViewModel.resetSession()
@@ -247,456 +260,456 @@ fun AppNavigation() {
                     onLoginClick = { navigateTo("auth") }
                 )
 
-            "auth" -> AuthScreen(
-                onSignUpClick = { navigateTo("signUp") },
-                onLogInClick = { navigateTo("login") }
-            )
-
-            "signUp" -> SignUpScreen(
-                signUpState = signUpState,
-                onBackClick = { goBack() },
-                onSignUpClick = { fullName, email, phoneNumber, emergencyName, emergencyPhone, vehicleType, plateNumber, password ->
-                    otpIdentifier = email.trim().lowercase()
-                    otpPurpose = "signup"
-                    authViewModel.signUp(
-                        fullName = fullName,
-                        email = email,
-                        phoneNumber = phoneNumber,
-                        emergencyName = emergencyName,
-                        emergencyPhone = emergencyPhone,
-                        vehicleType = vehicleType,
-                        plateNumber = plateNumber,
-                        password = password
-                    )
-                },
-                onLoginClick = { navigateTo("login") },
-                onSignUpSuccess = { navigateTo("otp") },
-                onResetState = { authViewModel.dismissDialog() }
-            )
-
-            "login" -> LoginScreen(
-                authViewModel = authViewModel,
-                onBackClick = { goBack() },
-                onLoginSuccess = {
-                    welcomeName = AuthSession.user?.fullName?.trim()?.takeIf { it.isNotBlank() }
-                    resetTo("dashboard")
-                    tripHistoryViewModel.refresh()
-                },
-                onUnverified = { email ->
-                    otpIdentifier = email.trim().lowercase()
-                    otpPurpose = "signup"
-                    otpViewModel.resend(otpIdentifier, "signup")
-                    navigateTo("otp")
-                },
-                onForgotPasswordClick = { navigateTo("forgotPassword") },
-                onGoogleClick = { startGoogleSignIn() },
-                onSignUpClick = { navigateTo("signUp") }
-            )
-
-            "driverRegistration" -> DriverRegistrationScreen(
-                googleName = selectedGoogleAccount?.first ?: "",
-                googleEmail = selectedGoogleAccount?.second ?: "",
-                signUpState = signUpState,
-                onBackClick = { goBack() },
-                onCompleteRegistration = { profile ->
-                    otpIdentifier = profile.email.trim().lowercase()
-                    otpPurpose = "signup"
-                    authViewModel.registerDriver(profile)
-                },
-                onNavigateToLogin = { navigateTo("otp") },
-                onResetState = { authViewModel.dismissDialog() }
-            )
-
-            "forgotPassword" -> {
-                LaunchedEffect(Unit) { otpViewModel.reset() }
-                ForgotPasswordScreen(
-                    state = otpState,
-                    onBackClick = {
-                        awaitingResetCode = false
-                        otpViewModel.reset()
-                        goBack()
-                    },
-                    onSendCodeClick = { identifier ->
-                        otpIdentifier = identifier
-                        otpPurpose = "reset"
-                        otpResetToken = null
-                        otpCode = ""
-                        isChangePasswordFromProfile = false
-                        awaitingResetCode = true
-                        otpViewModel.forgotPassword(otpIdentifier)
-                    },
-                    onLoginClick = {
-                        awaitingResetCode = false
-                        otpViewModel.reset()
-                        goBack()
-                    }
+                "auth" -> AuthScreen(
+                    onSignUpClick = { navigateTo("signUp") },
+                    onLogInClick = { navigateTo("login") }
                 )
-            }
 
-            "otp" -> {
-                LaunchedEffect(otpState) {
-                    val verified = otpState as? OtpUiState.Verified
-                    if (verified != null) {
-                        otpResetToken = verified.resetToken
-                        verified.identifier?.let { otpIdentifier = it }
-                        otpViewModel.reset()
-                        when (otpPurpose) {
-                            "signup" -> {
-                                Toast.makeText(context, "Email verified! You can now log in.", Toast.LENGTH_LONG).show()
-                                navigateTo("login")
-                            }
-                            "edit_profile" -> {
-                                isProfileEditUnlocked = true
-                                Toast.makeText(context, "OTP Verified! You can now edit your information.", Toast.LENGTH_SHORT).show()
-                                goBack()
-                            }
-                            else -> {
-                                if (isChangePasswordFromProfile) {
-                                    isPasswordEditUnlocked = true
-                                    Toast.makeText(context, "OTP Verified! Password unlocked.", Toast.LENGTH_SHORT).show()
+                "signUp" -> SignUpScreen(
+                    signUpState = signUpState,
+                    onBackClick = { goBack() },
+                    onSignUpClick = { fullName, email, phoneNumber, emergencyName, emergencyPhone, vehicleType, plateNumber, password ->
+                        otpIdentifier = email.trim().lowercase()
+                        otpPurpose = "signup"
+                        authViewModel.signUp(
+                            fullName = fullName,
+                            email = email,
+                            phoneNumber = phoneNumber,
+                            emergencyName = emergencyName,
+                            emergencyPhone = emergencyPhone,
+                            vehicleType = vehicleType,
+                            plateNumber = plateNumber,
+                            password = password
+                        )
+                    },
+                    onLoginClick = { navigateTo("login") },
+                    onSignUpSuccess = { navigateTo("otp") },
+                    onResetState = { authViewModel.dismissDialog() }
+                )
+
+                "login" -> LoginScreen(
+                    authViewModel = authViewModel,
+                    onBackClick = { goBack() },
+                    onLoginSuccess = {
+                        welcomeName = AuthSession.user?.fullName?.trim()?.takeIf { it.isNotBlank() }
+                        resetTo("dashboard")
+                        tripHistoryViewModel.refresh()
+                    },
+                    onUnverified = { email ->
+                        otpIdentifier = email.trim().lowercase()
+                        otpPurpose = "signup"
+                        otpViewModel.resend(otpIdentifier, "signup")
+                        navigateTo("otp")
+                    },
+                    onForgotPasswordClick = { navigateTo("forgotPassword") },
+                    onGoogleClick = { startGoogleSignIn() },
+                    onSignUpClick = { navigateTo("signUp") }
+                )
+
+                "driverRegistration" -> DriverRegistrationScreen(
+                    googleName = selectedGoogleAccount?.first ?: "",
+                    googleEmail = selectedGoogleAccount?.second ?: "",
+                    signUpState = signUpState,
+                    onBackClick = { goBack() },
+                    onCompleteRegistration = { profile ->
+                        otpIdentifier = profile.email.trim().lowercase()
+                        otpPurpose = "signup"
+                        authViewModel.registerDriver(profile)
+                    },
+                    onNavigateToLogin = { navigateTo("otp") },
+                    onResetState = { authViewModel.dismissDialog() }
+                )
+
+                "forgotPassword" -> {
+                    LaunchedEffect(Unit) { otpViewModel.reset() }
+                    ForgotPasswordScreen(
+                        state = otpState,
+                        onBackClick = {
+                            awaitingResetCode = false
+                            otpViewModel.reset()
+                            goBack()
+                        },
+                        onSendCodeClick = { identifier ->
+                            otpIdentifier = identifier
+                            otpPurpose = "reset"
+                            otpResetToken = null
+                            otpCode = ""
+                            isChangePasswordFromProfile = false
+                            awaitingResetCode = true
+                            otpViewModel.forgotPassword(otpIdentifier)
+                        },
+                        onLoginClick = {
+                            awaitingResetCode = false
+                            otpViewModel.reset()
+                            goBack()
+                        }
+                    )
+                }
+
+                "otp" -> {
+                    LaunchedEffect(otpState) {
+                        val verified = otpState as? OtpUiState.Verified
+                        if (verified != null) {
+                            otpResetToken = verified.resetToken
+                            verified.identifier?.let { otpIdentifier = it }
+                            otpViewModel.reset()
+                            when (otpPurpose) {
+                                "signup" -> {
+                                    Toast.makeText(context, "Email verified! You can now log in.", Toast.LENGTH_LONG).show()
+                                    navigateTo("login")
+                                }
+                                "edit_profile" -> {
+                                    isProfileEditUnlocked = true
+                                    Toast.makeText(context, "OTP Verified! You can now edit your information.", Toast.LENGTH_SHORT).show()
                                     goBack()
-                                } else {
-                                    navigateTo("createPassword")
+                                }
+                                else -> {
+                                    if (isChangePasswordFromProfile) {
+                                        isPasswordEditUnlocked = true
+                                        Toast.makeText(context, "OTP Verified! Password unlocked.", Toast.LENGTH_SHORT).show()
+                                        goBack()
+                                    } else {
+                                        navigateTo("createPassword")
+                                    }
                                 }
                             }
                         }
                     }
+                    OtpVerificationScreen(
+                        maskedDestination = maskDestination(otpIdentifier),
+                        state = otpState,
+                        isPhoneNumber = !otpIdentifier.contains("@"),
+                        onBackClick = {
+                            otpViewModel.reset()
+                            goBack()
+                        },
+                        onVerifyClick = { code ->
+                            otpCode = code
+                            otpViewModel.verify(otpIdentifier, code, otpPurpose)
+                        },
+                        onResendClick = {
+                            if (otpPurpose == "reset") {
+                                otpViewModel.forgotPassword(otpIdentifier)
+                            } else {
+                                otpViewModel.resend(otpIdentifier, otpPurpose)
+                            }
+                        }
+                    )
                 }
-                OtpVerificationScreen(
-                    maskedDestination = maskDestination(otpIdentifier),
-                    state = otpState,
-                    isPhoneNumber = !otpIdentifier.contains("@"),
-                    onBackClick = {
-                        otpViewModel.reset()
-                        goBack()
-                    },
-                    onVerifyClick = { code ->
-                        otpCode = code
-                        otpViewModel.verify(otpIdentifier, code, otpPurpose)
-                    },
-                    onResendClick = {
-                        if (otpPurpose == "reset") {
-                            otpViewModel.forgotPassword(otpIdentifier)
-                        } else {
-                            otpViewModel.resend(otpIdentifier, otpPurpose)
+
+                "createPassword" -> {
+                    val resetState = otpState
+                    LaunchedEffect(resetState) {
+                        if (resetState is OtpUiState.PasswordReset) {
+                            Toast.makeText(context, resetState.message, Toast.LENGTH_LONG).show()
+                            otpViewModel.reset()
+                            otpCode = ""
+                            otpResetToken = null
+                            navigateTo("login")
                         }
                     }
-                )
-            }
-
-            "createPassword" -> {
-                val resetState = otpState
-                LaunchedEffect(resetState) {
-                    if (resetState is OtpUiState.PasswordReset) {
-                        Toast.makeText(context, resetState.message, Toast.LENGTH_LONG).show()
-                        otpViewModel.reset()
-                        otpCode = ""
-                        otpResetToken = null
-                        navigateTo("login")
-                    }
+                    CreateNewPasswordScreen(
+                        isLoading = resetState is OtpUiState.Loading,
+                        serverError = (resetState as? OtpUiState.Error)?.message,
+                        onBackClick = { goBack() },
+                        onUpdatePasswordClick = { newPassword, _ ->
+                            otpViewModel.resetPassword(
+                                identifier = otpIdentifier,
+                                code = otpCode,
+                                newPassword = newPassword,
+                                resetToken = otpResetToken
+                            )
+                        }
+                    )
                 }
-                CreateNewPasswordScreen(
-                    isLoading = resetState is OtpUiState.Loading,
-                    serverError = (resetState as? OtpUiState.Error)?.message,
-                    onBackClick = { goBack() },
-                    onUpdatePasswordClick = { newPassword, _ ->
-                        otpViewModel.resetPassword(
-                            identifier = otpIdentifier,
-                            code = otpCode,
-                            newPassword = newPassword,
-                            resetToken = otpResetToken
-                        )
-                    }
-                )
-            }
 
-            "dashboard" -> DashboardScreen(
-                isHardwareConnected = hardwareStatus.esp32Connected,
-                welcomeName = welcomeName,
-                onWelcomeDismissed = { welcomeName = null },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "liveFeed" -> LiveFeedScreen(
-                hardwareStatus = hardwareStatus,
-                isHardwareAlertActive = isHardwareAlertActive,
-                onPreviewSurfaceChanged = { previewSurface = it },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "tripHistory" -> TripHistoryScreen(
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "settings" -> SettingsScreen(
-                isHardwareConnected = hardwareStatus.esp32Connected,
-                onLogoutClick = {
-                    clearSession()
-                    resetTo("auth")
-                },
-                onAccountProfileClick = { navigateTo("accountProfile") },
-                onCalibrateDeviceClick = { navigateTo("calibrateDevice") },
-                onConfigureBuzzerClick = { navigateTo("configureBuzzer") },
-                onArchiveClick = { navigateTo("archive") },
-                onHelpSupportClick = { navigateTo("helpSupport") },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "accountProfile" -> AccountProfileScreen(
-                driverName = AuthSession.user?.fullName ?: "Driver",
-                vehicleType = AuthSession.user?.vehicleType.orEmpty(),
-                plateNumber = AuthSession.user?.plateNumber.orEmpty(),
-                onBackClick = { goBack() },
-                onProfileRowClick = {
-                    isProfileEditUnlocked = false
-                    otpViewModel.reset()
-                    navigateTo("editProfile")
-                },
-                onChangePasswordClick = {
-                    isPasswordEditUnlocked = false
-                    isChangePasswordFromProfile = true
-                    otpViewModel.reset()
-                    navigateTo("changePassword")
-                },
-                onNotificationsClick = { navigateTo("notifications") },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "changePassword" -> {
-                val resetState = otpState
-                LaunchedEffect(resetState) {
-                    if (resetState is OtpUiState.PasswordReset) {
-                        Toast.makeText(context, resetState.message, Toast.LENGTH_LONG).show()
-                        otpViewModel.reset()
-                        otpCode = ""
-                        otpResetToken = null
-                        isPasswordEditUnlocked = false
-                        isChangePasswordFromProfile = false
-                        goBack()
-                    }
-                }
-                ChangePasswordScreen(
-                    otpState = otpState,
-                    isUnlocked = isPasswordEditUnlocked,
-                    onRequestOtpClick = { userEmail ->
-                        otpIdentifier = userEmail.trim().lowercase()
-                        otpPurpose = "reset"
-                        otpResetToken = null
-                        otpCode = ""
-                        isChangePasswordFromProfile = true
-                        awaitingResetCode = true
-                        otpViewModel.forgotPassword(otpIdentifier)
-                    },
-                    onSavePasswordClick = { newPassword ->
-                        otpViewModel.resetPassword(
-                            identifier = otpIdentifier,
-                            code = otpCode,
-                            newPassword = newPassword,
-                            resetToken = otpResetToken
-                        )
-                    },
-                    onBackClick = {
-                        isPasswordEditUnlocked = false
-                        isChangePasswordFromProfile = false
-                        otpViewModel.reset()
-                        goBack()
-                    },
+                "dashboard" -> DashboardScreen(
+                    isHardwareConnected = hardwareStatus.esp32Connected,
+                    welcomeName = welcomeName,
+                    onWelcomeDismissed = { welcomeName = null },
                     onTabDashboardClick = { navigateTo("dashboard") },
                     onTabCameraClick = { navigateTo("liveFeed") },
                     onTabMapClick = { navigateTo("tripHistory") },
                     onTabSettingsClick = { navigateTo("settings") }
                 )
-            }
 
-            "notifications" -> NotificationsScreen(
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
+                "liveFeed" -> LiveFeedScreen(
+                    hardwareStatus = hardwareStatus,
+                    isHardwareAlertActive = isHardwareAlertActive,
+                    onPreviewSurfaceChanged = { previewSurface = it },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
 
-            "editProfile" -> EditProfileScreen(
-                otpViewModel = otpViewModel,
-                isEditingUnlocked = isProfileEditUnlocked,
-                onRequestEditOtp = { userEmail ->
-                    otpIdentifier = userEmail.trim().lowercase()
-                    otpPurpose = "edit_profile"
-                    otpCode = ""
-                    awaitingProfileOtp = true
-                    otpViewModel.resend(otpIdentifier, "edit_profile")
-                },
-                onLockReset = { isProfileEditUnlocked = false },
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") },
-                onSaveToBackend = { fullName, email, phoneNumber, emergencyName, emergencyPhone, vehicleType, plateNumber ->
-                    authViewModel.updateProfile(
-                        context = context,
-                        fullName = fullName,
-                        email = email,
-                        phoneNumber = phoneNumber,
-                        emergencyName = emergencyName,
-                        emergencyPhone = emergencyPhone,
-                        vehicleType = vehicleType,
-                        plateNumber = plateNumber
-                    ) { success, message ->
-                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                        if (success) {
-                            isProfileEditUnlocked = false
+                "tripHistory" -> TripHistoryScreen(
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "settings" -> SettingsScreen(
+                    isHardwareConnected = hardwareStatus.esp32Connected,
+                    onLogoutClick = {
+                        clearSession()
+                        resetTo("auth")
+                    },
+                    onAccountProfileClick = { navigateTo("accountProfile") },
+                    onCalibrateDeviceClick = { navigateTo("calibrateDevice") },
+                    onConfigureBuzzerClick = { navigateTo("configureBuzzer") },
+                    onArchiveClick = { navigateTo("archive") },
+                    onHelpSupportClick = { navigateTo("helpSupport") },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "accountProfile" -> AccountProfileScreen(
+                    driverName = AuthSession.user?.fullName ?: "Driver",
+                    vehicleType = AuthSession.user?.vehicleType.orEmpty(),
+                    plateNumber = AuthSession.user?.plateNumber.orEmpty(),
+                    onBackClick = { goBack() },
+                    onProfileRowClick = {
+                        isProfileEditUnlocked = false
+                        otpViewModel.reset()
+                        navigateTo("editProfile")
+                    },
+                    onChangePasswordClick = {
+                        isPasswordEditUnlocked = false
+                        isChangePasswordFromProfile = true
+                        otpViewModel.reset()
+                        navigateTo("changePassword")
+                    },
+                    onNotificationsClick = { navigateTo("notifications") },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "changePassword" -> {
+                    val resetState = otpState
+                    LaunchedEffect(resetState) {
+                        if (resetState is OtpUiState.PasswordReset) {
+                            Toast.makeText(context, resetState.message, Toast.LENGTH_LONG).show()
+                            otpViewModel.reset()
+                            otpCode = ""
+                            otpResetToken = null
+                            isPasswordEditUnlocked = false
+                            isChangePasswordFromProfile = false
                             goBack()
                         }
                     }
+                    ChangePasswordScreen(
+                        otpState = otpState,
+                        isUnlocked = isPasswordEditUnlocked,
+                        onRequestOtpClick = { userEmail ->
+                            otpIdentifier = userEmail.trim().lowercase()
+                            otpPurpose = "reset"
+                            otpResetToken = null
+                            otpCode = ""
+                            isChangePasswordFromProfile = true
+                            awaitingResetCode = true
+                            otpViewModel.forgotPassword(otpIdentifier)
+                        },
+                        onSavePasswordClick = { newPassword ->
+                            otpViewModel.resetPassword(
+                                identifier = otpIdentifier,
+                                code = otpCode,
+                                newPassword = newPassword,
+                                resetToken = otpResetToken
+                            )
+                        },
+                        onBackClick = {
+                            isPasswordEditUnlocked = false
+                            isChangePasswordFromProfile = false
+                            otpViewModel.reset()
+                            goBack()
+                        },
+                        onTabDashboardClick = { navigateTo("dashboard") },
+                        onTabCameraClick = { navigateTo("liveFeed") },
+                        onTabMapClick = { navigateTo("tripHistory") },
+                        onTabSettingsClick = { navigateTo("settings") }
+                    )
                 }
-            )
 
-            "calibrateDevice" -> CalibrateDeviceScreen(
-                isHardwareConnected = hardwareStatus.esp32Connected,
-                onBackClick = { goBack() },
-                onStartCalibrationClick = { },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "configureBuzzer" -> ConfigureBuzzerScreen(
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "archive" -> {
-                val archiveState by tripHistoryViewModel.state.collectAsState()
-                ArchiveScreen(
-                    entries = archiveState.archivedTrips.map { trip ->
-                        ArchiveEntry(
-                            id = trip.id,
-                            title = "Drive session",
-                            dateLabel = trip.dateLabel,
-                            totalDuration = trip.totalDuration,
-                            incidents = trip.incidents,
-                            category = if (trip.incidents.isNotEmpty()) "alert" else "drive",
-                            isAlertType = trip.incidents.isNotEmpty()
-                        )
-                    },
-                    onRefresh = { tripHistoryViewModel.refresh() },
-                    onRestoreEntry = { tripId ->
-                        tripHistoryViewModel.restoreTrip(tripId) { restored ->
-                            val message = if (restored) {
-                                "Drive session restored to Trip History."
-                            } else {
-                                "Couldn't restore the drive session. Please try again."
-                            }
-                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    onDeleteEntry = { tripId -> tripHistoryViewModel.deleteArchivedTrip(tripId) },
+                "notifications" -> NotificationsScreen(
                     onBackClick = { goBack() },
                     onTabDashboardClick = { navigateTo("dashboard") },
                     onTabCameraClick = { navigateTo("liveFeed") },
                     onTabMapClick = { navigateTo("tripHistory") },
                     onTabSettingsClick = { navigateTo("settings") }
                 )
+
+                "editProfile" -> EditProfileScreen(
+                    otpViewModel = otpViewModel,
+                    isEditingUnlocked = isProfileEditUnlocked,
+                    onRequestEditOtp = { userEmail ->
+                        otpIdentifier = userEmail.trim().lowercase()
+                        otpPurpose = "edit_profile"
+                        otpCode = ""
+                        awaitingProfileOtp = true
+                        otpViewModel.resend(otpIdentifier, "edit_profile")
+                    },
+                    onLockReset = { isProfileEditUnlocked = false },
+                    onBackClick = { goBack() },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") },
+                    onSaveToBackend = { fullName, email, phoneNumber, emergencyName, emergencyPhone, vehicleType, plateNumber ->
+                        authViewModel.updateProfile(
+                            context = context,
+                            fullName = fullName,
+                            email = email,
+                            phoneNumber = phoneNumber,
+                            emergencyName = emergencyName,
+                            emergencyPhone = emergencyPhone,
+                            vehicleType = vehicleType,
+                            plateNumber = plateNumber
+                        ) { success, message ->
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                            if (success) {
+                                isProfileEditUnlocked = false
+                                goBack()
+                            }
+                        }
+                    }
+                )
+
+                "calibrateDevice" -> CalibrateDeviceScreen(
+                    isHardwareConnected = hardwareStatus.esp32Connected,
+                    onBackClick = { goBack() },
+                    onStartCalibrationClick = { },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "configureBuzzer" -> ConfigureBuzzerScreen(
+                    onBackClick = { goBack() },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "archive" -> {
+                    val archiveState by tripHistoryViewModel.state.collectAsState()
+                    ArchiveScreen(
+                        entries = archiveState.archivedTrips.map { trip ->
+                            ArchiveEntry(
+                                id = trip.id,
+                                title = "Drive session",
+                                dateLabel = trip.dateLabel,
+                                totalDuration = trip.totalDuration,
+                                incidents = trip.incidents,
+                                category = if (trip.incidents.isNotEmpty()) "alert" else "drive",
+                                isAlertType = trip.incidents.isNotEmpty()
+                            )
+                        },
+                        onRefresh = { tripHistoryViewModel.refresh() },
+                        onRestoreEntry = { tripId ->
+                            tripHistoryViewModel.restoreTrip(tripId) { restored ->
+                                val message = if (restored) {
+                                    "Drive session restored to Trip History."
+                                } else {
+                                    "Couldn't restore the drive session. Please try again."
+                                }
+                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDeleteEntry = { tripId -> tripHistoryViewModel.deleteArchivedTrip(tripId) },
+                        onBackClick = { goBack() },
+                        onTabDashboardClick = { navigateTo("dashboard") },
+                        onTabCameraClick = { navigateTo("liveFeed") },
+                        onTabMapClick = { navigateTo("tripHistory") },
+                        onTabSettingsClick = { navigateTo("settings") }
+                    )
+                }
+
+                "helpSupport" -> HelpSupportScreen(
+                    onBackClick = { goBack() },
+                    onContactSupportClick = { navigateTo("contactSupport") },
+                    onFaqClick = { navigateTo("faq") },
+                    onReportIncidentClick = { navigateTo("reportIncident") },
+                    onSuggestFeatureClick = { navigateTo("suggestFeature") },
+                    onWhatSystemDetectsClick = { navigateTo("whatSystemDetects") },
+                    onCameraClick = { navigateTo("liveFeed") },
+                    onPrivacyPolicyClick = { navigateTo("privacyPolicy") },
+                    onTermsConditionsClick = { navigateTo("termsConditions") },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "faq" -> FaqScreen(
+                    onBackClick = { goBack() },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "privacyPolicy" -> LegalInfoScreen(
+                    title = "Privacy Policy",
+                    body = PRIVACY_POLICY_TEXT,
+                    onBackClick = { goBack() },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "termsConditions" -> LegalInfoScreen(
+                    title = "Terms & Conditions",
+                    body = TERMS_AND_CONDITIONS_TEXT,
+                    onBackClick = { goBack() },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "contactSupport" -> ContactSupportScreen(
+                    onBackClick = { goBack() },
+                    onSubmitMessage = { _, _ -> },
+                    onAttachFileClick = { },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "reportIncident" -> ReportIncidentScreen(
+                    onBackClick = { goBack() },
+                    onSubmitReport = { _, _ -> },
+                    onAttachFileClick = { },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "suggestFeature" -> SuggestFeatureScreen(
+                    onBackClick = { goBack() },
+                    onSubmitIdea = { _, _ -> },
+                    onAttachFileClick = { },
+                    onTabDashboardClick = { navigateTo("dashboard") },
+                    onTabCameraClick = { navigateTo("liveFeed") },
+                    onTabMapClick = { navigateTo("tripHistory") },
+                    onTabSettingsClick = { navigateTo("settings") }
+                )
+
+                "whatSystemDetects" -> WhatSystemDetectsScreen(
+                    onBackClick = { goBack() }
+                )
             }
-
-            "helpSupport" -> HelpSupportScreen(
-                onBackClick = { goBack() },
-                onContactSupportClick = { navigateTo("contactSupport") },
-                onFaqClick = { navigateTo("faq") },
-                onReportIncidentClick = { navigateTo("reportIncident") },
-                onSuggestFeatureClick = { navigateTo("suggestFeature") },
-                onWhatSystemDetectsClick = { navigateTo("whatSystemDetects") },
-                onCameraClick = { navigateTo("liveFeed") },
-                onPrivacyPolicyClick = { navigateTo("privacyPolicy") },
-                onTermsConditionsClick = { navigateTo("termsConditions") },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "faq" -> FaqScreen(
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "privacyPolicy" -> LegalInfoScreen(
-                title = "Privacy Policy",
-                body = PRIVACY_POLICY_TEXT,
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "termsConditions" -> LegalInfoScreen(
-                title = "Terms & Conditions",
-                body = TERMS_AND_CONDITIONS_TEXT,
-                onBackClick = { goBack() },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "contactSupport" -> ContactSupportScreen(
-                onBackClick = { goBack() },
-                onSubmitMessage = { _, _ -> },
-                onAttachFileClick = { },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "reportIncident" -> ReportIncidentScreen(
-                onBackClick = { goBack() },
-                onSubmitReport = { _, _ -> },
-                onAttachFileClick = { },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "suggestFeature" -> SuggestFeatureScreen(
-                onBackClick = { goBack() },
-                onSubmitIdea = { _, _ -> },
-                onAttachFileClick = { },
-                onTabDashboardClick = { navigateTo("dashboard") },
-                onTabCameraClick = { navigateTo("liveFeed") },
-                onTabMapClick = { navigateTo("tripHistory") },
-                onTabSettingsClick = { navigateTo("settings") }
-            )
-
-            "whatSystemDetects" -> WhatSystemDetectsScreen(
-                onBackClick = { goBack() }
-            )
-          }
         }
 
         // Global Alert Banner para sa ibang tab. Hindi ito ipinapakita sa liveFeed at tripHistory
