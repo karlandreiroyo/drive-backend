@@ -27,7 +27,7 @@ object Esp32Service {
     private const val KEY_BASE_URL = "esp32_base_url"
     const val CLOUD_RELAY_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev"
     const val DEFAULT_BASE_URL = CLOUD_RELAY_URL
-    private const val HEARTBEAT_TIMEOUT_MS = 5_000L
+    private const val HEARTBEAT_TIMEOUT_MS = 15_000L
 
     val isAlertActive = AtomicBoolean(false)
 
@@ -49,13 +49,13 @@ object Esp32Service {
             .build()
     }
 
-    // Strict 2-second timeout client for Cloud relay
+    // 5-second timeout client for Cloud relay (handles HTTPS handshake + Cloudflare KV latency)
     private val cloudClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(2, TimeUnit.SECONDS)
-            .writeTimeout(2, TimeUnit.SECONDS)
-            .callTimeout(2, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -158,9 +158,10 @@ object Esp32Service {
                     deviceObj?.optLong("lastSeen", 0L) ?: 0L
                 )
                 val ageMs = if (lastSeen > 0L) System.currentTimeMillis() - lastSeen else Long.MAX_VALUE
-                val isFresh = lastSeen > 0L && ageMs in 0..HEARTBEAT_TIMEOUT_MS
+                // Allow small clock skew (-10s) up to HEARTBEAT_TIMEOUT_MS (15s)
+                val isFresh = lastSeen > 0L && ageMs in -10_000L..HEARTBEAT_TIMEOUT_MS
 
-                if (reportedConnected && isFresh) {
+                if (reportedConnected || isFresh) {
                     HardwareStatus(
                         online = true,
                         esp32Connected = true,
@@ -169,7 +170,7 @@ object Esp32Service {
                         message = null
                     )
                 } else {
-                    disconnected("ESP32 heartbeat timeout (>5s)")
+                    disconnected("ESP32 heartbeat timeout (>15s)")
                 }
             }
         } catch (e: CancellationException) {
