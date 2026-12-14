@@ -60,6 +60,7 @@ import java.util.Locale
 
 private const val BACKEND_DETECTIONS_URL = "https://YOUR-BACKEND-URL/api/detections"
 private const val DEFAULT_ACTIVE_USER_ID = 1
+private const val CAMERA_STARTUP_GRACE_MS = 3_500L
 
 private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
     withContext(Dispatchers.IO) {
@@ -181,6 +182,17 @@ fun LiveFeedScreen(
             !isSessionPausedByHardware &&
             (pi.enabled.value || hasCameraPermission)
 
+    // Startup grace guard so opening PiCam or webcam never triggers an immediate false vibration/alert
+    var cameraStartupGraceReady by remember { mutableStateOf(false) }
+    LaunchedEffect(isAnyCameraSourceActive, pi.enabled.value) {
+        cameraStartupGraceReady = false
+        cloudflareDrowsyActive = false
+        if (isAnyCameraSourceActive) {
+            delay(CAMERA_STARTUP_GRACE_MS)
+            cameraStartupGraceReady = true
+        }
+    }
+
     LaunchedEffect(isEsp32Online, isDrivingActive) {
         if (!isEsp32Online) {
             cloudflareDrowsyActive = false
@@ -210,9 +222,9 @@ fun LiveFeedScreen(
             return@LaunchedEffect
         }
 
-        val sessionOpenTime = System.currentTimeMillis()
         clearRemoteAndLocalAlertState("Alert")
-        delay(3_000L)
+        delay(CAMERA_STARTUP_GRACE_MS)
+        val freshWindowStart = System.currentTimeMillis()
 
         val relayEndpoints = listOf(
             "https://drive-app-relay.webcam-cloud-server.workers.dev/status",
@@ -238,11 +250,11 @@ fun LiveFeedScreen(
                             if (body.trim().startsWith("{")) {
                                 val json = JSONObject(body)
                                 val alertTimestamp = json.optLong("timestamp", 0L)
-                                val isFreshAlert = alertTimestamp == 0L || alertTimestamp >= sessionOpenTime
+                                val isFreshAlert = alertTimestamp > 0L && alertTimestamp >= freshWindowStart
                                 val rawDrowsy = json.optBoolean("drowsy", false) ||
                                         json.optBoolean("drowsyActive", false)
                                 detected = rawDrowsy && isFreshAlert
-                                ts = if (alertTimestamp > 0L) alertTimestamp else System.currentTimeMillis()
+                                ts = if (alertTimestamp > 0L) alertTimestamp else 0L
                                 val lbl = json.optString("label", "")
                                 if (lbl.isNotBlank() && !lbl.equals("Alert", ignoreCase = true)) {
                                     labelText = lbl
@@ -257,7 +269,7 @@ fun LiveFeedScreen(
             }
             cloudflareDrowsyActive = result.first
             cloudflareAlertLabel = result.second
-            if (result.first && result.third != lastSeenTimestamp) {
+            if (result.first && result.third > 0L && result.third != lastSeenTimestamp) {
                 lastSeenTimestamp = result.third
                 cloudflareAlertTriggerKey = System.currentTimeMillis()
             } else if (!result.first) {
@@ -268,6 +280,7 @@ fun LiveFeedScreen(
     }
 
     val isExternalDrowsyActive = isAnyCameraSourceActive &&
+            cameraStartupGraceReady &&
             (hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive)
 
     var showAlert by remember { mutableStateOf(false) }
@@ -309,8 +322,8 @@ fun LiveFeedScreen(
         }
     }
 
-    LaunchedEffect(lastEvent, isAnyCameraSourceActive) {
-        if (!isAnyCameraSourceActive || lastEvent == null) {
+    LaunchedEffect(lastEvent, isAnyCameraSourceActive, cameraStartupGraceReady) {
+        if (!isAnyCameraSourceActive || !cameraStartupGraceReady || lastEvent == null) {
             if (!isExternalDrowsyActive) {
                 showAlert = false
                 alertEvent = null

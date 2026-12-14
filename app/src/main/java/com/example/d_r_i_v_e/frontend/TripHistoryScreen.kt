@@ -88,9 +88,10 @@ fun TripHistoryScreen(
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
+    var observedAlertCount by remember { mutableIntStateOf(0) }
     var handledEventTimestamp by remember { mutableLongStateOf(lastEvent?.timestamp ?: 0L) }
 
-    val sessionIncidentCount = maxOf(liveIncidentCount, yawnCount)
+    val sessionIncidentCount = maxOf(liveIncidentCount, yawnCount, observedAlertCount)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -104,6 +105,7 @@ fun TripHistoryScreen(
             showAlert = false
             alertEvent = null
             yawnCount = 0
+            observedAlertCount = 0
         }
     }
 
@@ -117,6 +119,7 @@ fun TripHistoryScreen(
 
         if (event.timestamp > handledEventTimestamp) {
             handledEventTimestamp = event.timestamp
+            observedAlertCount += 1
             val rawLabel = event.label.trim().lowercase()
             val isYawnOrMotion = rawLabel.contains("yawn") ||
                     rawLabel.contains("motion") ||
