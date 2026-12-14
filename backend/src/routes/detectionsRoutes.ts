@@ -1,12 +1,32 @@
 import { Router, Request, Response } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth, AuthenticatedRequest } from '../middleware/requireAuth.js';
+import {
+    sendEmergencyIncidentEmail,
+    type AlertCategory,
+    type EmergencyIncident,
+} from '../lib/emailService.js';
+import { sendEmergencyIncidentSms } from '../lib/smsService.js';
 
 const router: Router = Router();
 
 const DETECTION_TYPE_MAX_LENGTH = 64;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+
+function resolveCategory(detectionType: string): AlertCategory {
+    const normalized = detectionType.toLowerCase();
+    if (
+        normalized.includes('drows') ||
+        normalized.includes('eye') ||
+        normalized.includes('sleep') ||
+        normalized.includes('yawn') ||
+        normalized.includes('fatigue')
+    ) {
+        return 'drowsiness';
+    }
+    return 'alert';
+}
 
 router.get('/detections', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
     try {
@@ -78,7 +98,7 @@ router.post('/detections', async (req: Request, res: Response): Promise<Response
 
         const { data: user, error: userError } = await supabase
             .from('users')
-            .select('id')
+            .select('id, email, phone, full_name')
             .eq('id', userId)
             .maybeSingle();
 
@@ -105,6 +125,33 @@ router.post('/detections', async (req: Request, res: Response): Promise<Response
             return res.status(500).json({
                 success: false,
                 message: 'Failed to log the detection. Please try again.',
+            });
+        }
+
+        const eventTime = new Date(
+            Number.isSafeInteger(deviceTimestamp) && deviceTimestamp > 0
+                ? deviceTimestamp
+                : Date.now()
+        );
+        const category = resolveCategory(detectionType);
+        const incident: EmergencyIncident = {
+            incidentType: detectionType,
+            confidence,
+            description: `${detectionType} detected (${Math.round(confidence * 100)}% confidence)`,
+            time: eventTime.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
+            date: eventTime.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+            tripLabel: 'Live Driving Session',
+            category,
+        };
+
+        if (user.phone) {
+            sendEmergencyIncidentSms([String(user.phone)], user.full_name ?? null, [incident]).catch((err) => {
+                console.error('[detectionsRoutes] iProg SMS error:', err);
+            });
+        }
+        if (user.email) {
+            sendEmergencyIncidentEmail(String(user.email), user.full_name ?? null, [incident]).catch((err) => {
+                console.error('[detectionsRoutes] Brevo email error:', err);
             });
         }
 

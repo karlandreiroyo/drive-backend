@@ -84,12 +84,13 @@ fun TripHistoryScreen(
 
     val isDrivingActive = sessionState == DrivingSessionState.Active || sessionStartedAt != null
     val startedAt = if (isDrivingActive) sessionStartedAt else null
-    val sessionIncidentCount = liveIncidentCount
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
     var handledEventTimestamp by remember { mutableLongStateOf(lastEvent?.timestamp ?: 0L) }
+
+    val sessionIncidentCount = maxOf(liveIncidentCount, yawnCount)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -531,6 +532,7 @@ private fun TripCard(
             combined.contains("yawn") || combined.contains("motion") || combined.contains("head")
         }
     }
+    val effectiveIncidentCount = maxOf(trip.incidents.size, tripYawnCount)
     val displayDuration = if (trip.totalDuration.isNotBlank() && trip.totalDuration != "Duration unavailable") {
         trip.totalDuration
     } else {
@@ -556,7 +558,7 @@ private fun TripCard(
                 modifier = Modifier.weight(1f)
             )
 
-            IncidentBadge(count = trip.incidents.size)
+            IncidentBadge(count = effectiveIncidentCount)
 
             Spacer(modifier = Modifier.width(8.dp))
 
@@ -715,7 +717,6 @@ private fun formatIncidentTime(rawTime: String): String {
         return outFormat.format(Date(millis))
     }
 
-    // API 24 compatible ISO-8601 parsing gamit ang SimpleDateFormat
     val isoPatterns = listOf(
         "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
         "yyyy-MM-dd'T'HH:mm:ssXXX",

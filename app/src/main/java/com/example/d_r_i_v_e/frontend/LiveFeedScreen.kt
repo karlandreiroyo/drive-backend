@@ -58,10 +58,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
+private const val BACKEND_DETECTIONS_URL = "https://YOUR-BACKEND-URL/api/detections"
+private const val DEFAULT_ACTIVE_USER_ID = 1
+
 private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
     withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        // 1. Reset Cloudflare relay drowsy state so stale alerts do not persist when camera/session is OFF
         try {
             val clearConn = (URL("https://drive-app-relay.webcam-cloud-server.workers.dev/update")
                 .openConnection() as HttpURLConnection).apply {
@@ -79,7 +81,6 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
         } catch (_: Exception) {
         }
 
-        // 2. Also send /clear to local ESP32 if reachable on Wi-Fi
         try {
             val localClear = (URL("http://192.168.68.122/clear")
                 .openConnection() as HttpURLConnection).apply {
@@ -90,6 +91,37 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
             }
             localClear.responseCode
             localClear.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+private suspend fun notifyBackendDetection(
+    userId: Int,
+    detectionType: String,
+    confidence: Float,
+    deviceTimestamp: Long
+) {
+    if (BACKEND_DETECTIONS_URL.contains("YOUR-BACKEND-URL")) return
+    withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL(BACKEND_DETECTIONS_URL)
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json")
+                doOutput = true
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            val payload = JSONObject().apply {
+                put("userId", userId)
+                put("detectionType", detectionType)
+                put("confidence", confidence.toDouble())
+                put("deviceTimestamp", deviceTimestamp)
+            }.toString()
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            conn.responseCode
+            conn.disconnect()
         } catch (_: Exception) {
         }
     }
@@ -143,13 +175,11 @@ fun LiveFeedScreen(
     var permissionDenied by remember { mutableStateOf(false) }
     var permissionRequestInFlight by remember { mutableStateOf(false) }
 
-    // Active camera source: either Pi Camera toggle is ON or Phone Camera is actively streaming
     val isAnyCameraSourceActive = isDrivingActive &&
             isEsp32Online &&
             !isSessionPausedByHardware &&
             (pi.enabled.value || hasCameraPermission)
 
-    // Kapag nag-OFFLINE ang ESP32: i-clear ang lumang alert/readings at i-pause kung may active session
     LaunchedEffect(isEsp32Online, isDrivingActive) {
         if (!isEsp32Online) {
             cloudflareDrowsyActive = false
@@ -166,7 +196,6 @@ fun LiveFeedScreen(
         }
     }
 
-    // Kapag naka-OFF ang Pi Camera toggle o hindi active ang session, i-clear agad ang stale alert state
     LaunchedEffect(pi.enabled.value, isDrivingActive) {
         if (!pi.enabled.value || !isDrivingActive) {
             cloudflareDrowsyActive = false
@@ -174,7 +203,6 @@ fun LiveFeedScreen(
         }
     }
 
-    // Direct polling sa drive-app-relay habang naka-Pi Camera / Cloudflare mode
     LaunchedEffect(isDrivingActive, pi.enabled.value, isEsp32Online) {
         if (!isDrivingActive || !pi.enabled.value || !isEsp32Online) {
             cloudflareDrowsyActive = false
@@ -182,11 +210,7 @@ fun LiveFeedScreen(
         }
 
         val sessionOpenTime = System.currentTimeMillis()
-
-        // 1. I-clear muna ang anumang lumang drowsy=true sa Cloudflare relay pagka-open ng camera
         clearRemoteAndLocalAlertState("Alert")
-
-        // 2. Hintayin munang mag-load nang tuluyan ang video stream bago mag-check ng alert
         delay(3_000L)
 
         val relayEndpoints = listOf(
@@ -223,7 +247,6 @@ fun LiveFeedScreen(
                             }
                         }
                     } catch (_: Exception) {
-                        // Try next endpoint
                     }
                 }
                 detected to labelText
@@ -234,7 +257,6 @@ fun LiveFeedScreen(
         }
     }
 
-    // Gate external drowsiness alert strictly behind active driving session + active camera source
     val isExternalDrowsyActive = isAnyCameraSourceActive &&
             (hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive)
 
@@ -242,6 +264,8 @@ fun LiveFeedScreen(
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
     var showFatigueWarning by remember { mutableStateOf(false) }
+    var lastNotifiedBackendAt by remember { mutableLongStateOf(0L) }
+    val notifyCooldownMs = 15_000L
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -311,12 +335,25 @@ fun LiveFeedScreen(
             } else {
                 hardwareStatus.message?.takeIf { it.isNotBlank() } ?: "Eyes Closed"
             }
+            val now = System.currentTimeMillis()
             alertEvent = DetectionEvent(
                 label = relayLabel,
                 confidence = 0.90f,
-                timestamp = System.currentTimeMillis()
+                timestamp = now
             )
             showAlert = true
+
+            if (now - lastNotifiedBackendAt >= notifyCooldownMs) {
+                lastNotifiedBackendAt = now
+                scope.launch {
+                    notifyBackendDetection(
+                        userId = DEFAULT_ACTIVE_USER_ID,
+                        detectionType = relayLabel,
+                        confidence = 0.90f,
+                        deviceTimestamp = now
+                    )
+                }
+            }
         } else if (!isExternalDrowsyActive) {
             showAlert = false
         }
@@ -346,7 +383,6 @@ fun LiveFeedScreen(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Header row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -359,10 +395,8 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Pi Camera Bar (Switch)
                     PiCameraBar(handle = pi, isDrivingActive = isDrivingActive && isEsp32Online)
 
-                    // Camera Preview Box: Pi Camera Main Stream or Phone Camera Preview
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -413,7 +447,6 @@ fun LiveFeedScreen(
                             }
                         }
 
-                        // ESP32 Status badge
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -442,7 +475,6 @@ fun LiveFeedScreen(
                             )
                         }
 
-                        // Metrics overlay (resets to "--" when OFFLINE, idle, or paused)
                         LiveMetricsOverlay(
                             detectionViewModel = detectionViewModel,
                             isDrivingActive = isDrivingActive,
@@ -457,7 +489,6 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Hardware Offline Mid-Session Warning Banner
                     if (isDrivingActive && !isEsp32Online) {
                         Row(
                             modifier = Modifier
@@ -485,7 +516,6 @@ fun LiveFeedScreen(
                         }
                     }
 
-                    // Fatigue Warning Banner
                     if (isAnyCameraSourceActive && showFatigueWarning) {
                         Row(
                             modifier = Modifier
@@ -513,7 +543,6 @@ fun LiveFeedScreen(
                         }
                     }
 
-                    // Status Banner
                     LiveStatusBanner(
                         detectionViewModel = detectionViewModel,
                         sessionState = sessionState,
@@ -562,7 +591,6 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Start / Stop Session Button
                     Button(
                         onClick = {
                             if (isDrivingActive) {
@@ -636,7 +664,6 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Trip Duration Footer
                     LiveTripDurationFooter(
                         isDrivingActive = isDrivingActive,
                         isPaused = isSessionPausedByHardware,
