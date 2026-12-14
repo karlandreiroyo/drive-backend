@@ -51,11 +51,49 @@ import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import com.example.d_r_i_v_e.backend.routes.LocalLogStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+
+private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
+    withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        // 1. Reset Cloudflare relay drowsy state so stale alerts do not persist when camera/session is OFF
+        try {
+            val clearConn = (URL("https://drive-app-relay.webcam-cloud-server.workers.dev/update")
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Cache-Control", "no-store")
+                doOutput = true
+                connectTimeout = 2000
+                readTimeout = 2000
+            }
+            val clearPayload = """{"drowsy":false,"label":"$reasonLabel","confidence":0,"smsSentOnline":false,"timestamp":$now}"""
+            clearConn.outputStream.use { it.write(clearPayload.toByteArray(Charsets.UTF_8)) }
+            clearConn.responseCode
+            clearConn.disconnect()
+        } catch (_: Exception) {
+        }
+
+        // 2. Also send /clear to local ESP32 if reachable on Wi-Fi
+        try {
+            val localClear = (URL("http://192.168.68.122/clear")
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Cache-Control", "no-store")
+                connectTimeout = 1200
+                readTimeout = 1200
+            }
+            localClear.responseCode
+            localClear.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+}
 
 @Composable
 fun LiveFeedScreen(
@@ -68,6 +106,7 @@ fun LiveFeedScreen(
     onTabSettingsClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val activityOwner = context as? ViewModelStoreOwner
     val detectionViewModel: DetectionViewModel = if (activityOwner != null) {
         viewModel(viewModelStoreOwner = activityOwner)
@@ -93,6 +132,23 @@ fun LiveFeedScreen(
 
     val pi = rememberPiCamera(isDrivingActive && isEsp32Online)
 
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var permissionDenied by remember { mutableStateOf(false) }
+    var permissionRequestInFlight by remember { mutableStateOf(false) }
+
+    // Active camera source: either Pi Camera toggle is ON or Phone Camera is actively streaming
+    val isAnyCameraSourceActive = isDrivingActive &&
+            isEsp32Online &&
+            !isSessionPausedByHardware &&
+            (pi.enabled.value || hasCameraPermission)
+
     // Kapag nag-OFFLINE ang ESP32: i-clear ang lumang alert/readings at i-pause kung may active session
     LaunchedEffect(isEsp32Online, isDrivingActive) {
         if (!isEsp32Online) {
@@ -110,6 +166,14 @@ fun LiveFeedScreen(
         }
     }
 
+    // Kapag naka-OFF ang Pi Camera toggle o hindi active ang session, i-clear agad ang stale alert state
+    LaunchedEffect(pi.enabled.value, isDrivingActive) {
+        if (!pi.enabled.value || !isDrivingActive) {
+            cloudflareDrowsyActive = false
+            clearRemoteAndLocalAlertState(if (!isDrivingActive) "Session Idle" else "Camera Off")
+        }
+    }
+
     // Direct polling sa drive-app-relay habang naka-Pi Camera / Cloudflare mode
     LaunchedEffect(isDrivingActive, pi.enabled.value, isEsp32Online) {
         if (!isDrivingActive || !pi.enabled.value || !isEsp32Online) {
@@ -120,23 +184,7 @@ fun LiveFeedScreen(
         val sessionOpenTime = System.currentTimeMillis()
 
         // 1. I-clear muna ang anumang lumang drowsy=true sa Cloudflare relay pagka-open ng camera
-        withContext(Dispatchers.IO) {
-            try {
-                val clearConn = (URL("https://drive-app-relay.webcam-cloud-server.workers.dev/update")
-                    .openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Cache-Control", "no-store")
-                    doOutput = true
-                    connectTimeout = 2000
-                    readTimeout = 2000
-                }
-                val clearPayload = """{"drowsy":false,"label":"Alert","confidence":1,"timestamp":$sessionOpenTime}"""
-                clearConn.outputStream.use { it.write(clearPayload.toByteArray(Charsets.UTF_8)) }
-                clearConn.responseCode
-            } catch (_: Exception) {
-            }
-        }
+        clearRemoteAndLocalAlertState("Alert")
 
         // 2. Hintayin munang mag-load nang tuluyan ang video stream bago mag-check ng alert
         delay(3_000L)
@@ -186,24 +234,14 @@ fun LiveFeedScreen(
         }
     }
 
-    val isExternalDrowsyActive = isEsp32Online && !isSessionPausedByHardware &&
+    // Gate external drowsiness alert strictly behind active driving session + active camera source
+    val isExternalDrowsyActive = isAnyCameraSourceActive &&
             (hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive)
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
     var showFatigueWarning by remember { mutableStateOf(false) }
-
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-    var permissionDenied by remember { mutableStateOf(false) }
-    var permissionRequestInFlight by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -219,14 +257,14 @@ fun LiveFeedScreen(
         hasCameraPermission = ContextCompat.checkSelfPermission(
             context, Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasCameraPermission && isDrivingActive) {
+        if (!hasCameraPermission && isDrivingActive && !pi.enabled.value) {
             permissionDenied = true
             detectionViewModel.onCameraError("Camera permission was revoked. Grant permission to restart.")
         }
     }
 
-    LaunchedEffect(isDrivingActive, isEsp32Online) {
-        if (!isDrivingActive || !isEsp32Online) {
+    LaunchedEffect(isDrivingActive, isEsp32Online, isAnyCameraSourceActive) {
+        if (!isDrivingActive || !isEsp32Online || !isAnyCameraSourceActive) {
             yawnCount = 0
             showFatigueWarning = false
             showAlert = false
@@ -237,8 +275,8 @@ fun LiveFeedScreen(
         }
     }
 
-    LaunchedEffect(lastEvent, isDrivingActive, isEsp32Online) {
-        if (!isDrivingActive || !isEsp32Online || isSessionPausedByHardware || lastEvent == null) {
+    LaunchedEffect(lastEvent, isAnyCameraSourceActive) {
+        if (!isAnyCameraSourceActive || lastEvent == null) {
             if (!isExternalDrowsyActive) {
                 showAlert = false
                 alertEvent = null
@@ -266,8 +304,8 @@ fun LiveFeedScreen(
         }
     }
 
-    LaunchedEffect(isExternalDrowsyActive, isDrivingActive) {
-        if (isDrivingActive && isExternalDrowsyActive) {
+    LaunchedEffect(isExternalDrowsyActive, isAnyCameraSourceActive) {
+        if (isAnyCameraSourceActive && isExternalDrowsyActive) {
             val relayLabel = if (cloudflareDrowsyActive) {
                 cloudflareAlertLabel
             } else {
@@ -279,7 +317,7 @@ fun LiveFeedScreen(
                 timestamp = System.currentTimeMillis()
             )
             showAlert = true
-        } else if (!isExternalDrowsyActive && lastEvent == null) {
+        } else if (!isExternalDrowsyActive) {
             showAlert = false
         }
     }
@@ -375,7 +413,7 @@ fun LiveFeedScreen(
                             }
                         }
 
-                        // ESP32 Status badge (Red OFFLINE by default until heartbeat confirmed)
+                        // ESP32 Status badge
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -404,7 +442,7 @@ fun LiveFeedScreen(
                             )
                         }
 
-                        // Metrics overlay (resets to "--" when OFFLINE or paused)
+                        // Metrics overlay (resets to "--" when OFFLINE, idle, or paused)
                         LiveMetricsOverlay(
                             detectionViewModel = detectionViewModel,
                             isDrivingActive = isDrivingActive,
@@ -447,8 +485,8 @@ fun LiveFeedScreen(
                         }
                     }
 
-                    // Fatigue Warning Banner (kapag 2 or 3+ yawns na ang na-detect)
-                    if (isDrivingActive && isEsp32Online && showFatigueWarning) {
+                    // Fatigue Warning Banner
+                    if (isAnyCameraSourceActive && showFatigueWarning) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -524,7 +562,7 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Start / Stop Session Button (disabled when ESP32 is OFFLINE)
+                    // Start / Stop Session Button
                     Button(
                         onClick = {
                             if (isDrivingActive) {
@@ -532,6 +570,9 @@ fun LiveFeedScreen(
                                 showFatigueWarning = false
                                 cloudflareDrowsyActive = false
                                 isSessionPausedByHardware = false
+                                scope.launch {
+                                    clearRemoteAndLocalAlertState("Session Stopped")
+                                }
                                 detectionViewModel.finishSession { message ->
                                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                 }
@@ -544,15 +585,19 @@ fun LiveFeedScreen(
                                     ).show()
                                     return@Button
                                 }
-                                hasCameraPermission = ContextCompat.checkSelfPermission(
-                                    context, Manifest.permission.CAMERA
-                                ) == PackageManager.PERMISSION_GRANTED
-                                permissionDenied = false
-                                if (hasCameraPermission) {
+                                if (pi.enabled.value) {
                                     detectionViewModel.startSession()
                                 } else {
-                                    permissionRequestInFlight = true
-                                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                                        context, Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    permissionDenied = false
+                                    if (hasCameraPermission) {
+                                        detectionViewModel.startSession()
+                                    } else {
+                                        permissionRequestInFlight = true
+                                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                                    }
                                 }
                             }
                         },
@@ -611,7 +656,7 @@ fun LiveFeedScreen(
         }
 
         AnimatedVisibility(
-            visible = showAlert && isEsp32Online && !isSessionPausedByHardware,
+            visible = showAlert && isAnyCameraSourceActive,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -752,7 +797,8 @@ private fun LiveStatusBanner(
     statusMessage: String?
 ) {
     val monitorFrame by detectionViewModel.monitorFrame.collectAsState()
-    val isDrowsyNow = isEsp32Online && !isPaused && (isExternalDrowsyActive || (monitorFrame?.drowsy == true))
+    val isDrowsyNow = isDrivingActive && isEsp32Online && !isPaused &&
+            (isExternalDrowsyActive || (monitorFrame?.drowsy == true))
 
     Box(
         modifier = Modifier
