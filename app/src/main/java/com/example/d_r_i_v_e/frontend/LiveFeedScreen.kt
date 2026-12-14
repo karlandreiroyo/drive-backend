@@ -80,6 +80,8 @@ fun LiveFeedScreen(
     val logStatus by detectionViewModel.logStatus.collectAsState()
     val statusMessage by detectionViewModel.statusMessage.collectAsState()
 
+    val isExternalDrowsyActive = hardwareStatus.alertActive || isHardwareAlertActive
+
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
@@ -123,10 +125,13 @@ fun LiveFeedScreen(
         }
     }
 
+    // Trigger top banner kapag may local ML Kit detection OR Cloudflare/Pi Camera drowsiness alert (kahit Close: 1)
     LaunchedEffect(lastEvent, isDrivingActive) {
         if (!isDrivingActive || lastEvent == null) {
-            showAlert = false
-            alertEvent = null
+            if (!isExternalDrowsyActive) {
+                showAlert = false
+                alertEvent = null
+            }
         } else {
             val rawLabel = lastEvent!!.label.trim().lowercase()
             val isYawnOrMotion = rawLabel.contains("yawn") || rawLabel.contains("motion") || rawLabel.contains("head")
@@ -146,6 +151,20 @@ fun LiveFeedScreen(
             alertEvent = normalizedEvent
             showAlert = true
             delay(3_000)
+            showAlert = false
+        }
+    }
+
+    LaunchedEffect(isExternalDrowsyActive, isDrivingActive) {
+        if (isDrivingActive && isExternalDrowsyActive) {
+            val relayLabel = hardwareStatus.message?.takeIf { it.isNotBlank() } ?: "Eyes Closed"
+            alertEvent = DetectionEvent(
+                label = relayLabel,
+                confidence = 0.90f,
+                timestamp = System.currentTimeMillis()
+            )
+            showAlert = true
+        } else if (!isExternalDrowsyActive && lastEvent == null) {
             showAlert = false
         }
     }
@@ -270,10 +289,12 @@ fun LiveFeedScreen(
                             )
                         }
 
-                        // Metrics overlay sa ibabang bahagi ng camera box
+                        // Metrics overlay sa ibabang bahagi ng camera box (synced sa Pi Camera + Phone Camera)
                         LiveMetricsOverlay(
                             detectionViewModel = detectionViewModel,
                             isDrivingActive = isDrivingActive,
+                            isPiCameraMode = pi.enabled.value,
+                            isExternalDrowsyActive = isExternalDrowsyActive,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
@@ -314,14 +335,15 @@ fun LiveFeedScreen(
                         detectionViewModel = detectionViewModel,
                         sessionState = sessionState,
                         isDrivingActive = isDrivingActive,
+                        isExternalDrowsyActive = isExternalDrowsyActive,
                         permissionDenied = permissionDenied,
                         logStatus = logStatus,
                         statusMessage = statusMessage
                     )
 
                     val hardwareNote = when {
-                        hardwareStatus.alertActive || isHardwareAlertActive ->
-                            "Drowsy alert active (buzzer + vibration)"
+                        isExternalDrowsyActive ->
+                            "Drowsy alert active (buzzer + vibration + SMS)"
                         !hardwareStatus.esp32Connected &&
                                 !hardwareStatus.message.isNullOrBlank() &&
                                 !hardwareStatus.message.equals("timeout", ignoreCase = true) ->
@@ -331,7 +353,7 @@ fun LiveFeedScreen(
                     if (hardwareNote != null) {
                         Text(
                             text = hardwareNote,
-                            color = if (hardwareStatus.esp32Connected) Color(0xFFFF6B6B)
+                            color = if (isExternalDrowsyActive || hardwareStatus.esp32Connected) Color(0xFFFF6B6B)
                             else Color.White.copy(alpha = 0.6f),
                             fontSize = 10.sp,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
@@ -453,32 +475,49 @@ fun LiveFeedScreen(
 private fun LiveMetricsOverlay(
     detectionViewModel: DetectionViewModel,
     isDrivingActive: Boolean,
+    isPiCameraMode: Boolean,
+    isExternalDrowsyActive: Boolean,
     modifier: Modifier = Modifier
 ) {
     val metrics by detectionViewModel.monitorFrame.collectAsState()
 
-    val blinkText = remember(metrics?.blinkRatePerMinute, isDrivingActive) {
-        metrics?.blinkRatePerMinute?.let { "$it bpm" } ?: if (isDrivingActive) "Calibrating…" else "--"
+    val isDrowsyNow = isExternalDrowsyActive || (metrics?.drowsy == true)
+
+    val blinkText = remember(metrics?.blinkRatePerMinute, isDrivingActive, isPiCameraMode) {
+        when {
+            !isDrivingActive -> "--"
+            isPiCameraMode -> "YOLO AI"
+            metrics?.blinkRatePerMinute != null -> "${metrics?.blinkRatePerMinute} bpm"
+            else -> "Calibrating…"
+        }
     }
 
-    val eyesText = remember(metrics, isDrivingActive) {
+    val eyesText = remember(metrics, isDrivingActive, isPiCameraMode, isDrowsyNow) {
         when {
-            metrics == null -> if (isDrivingActive) "Calibrating…" else "--"
-            metrics?.drowsy == true -> "Drowsy"
+            !isDrivingActive -> "--"
+            isDrowsyNow -> "Drowsy"
+            isPiCameraMode -> "Alert"
+            metrics == null -> "Calibrating…"
             else -> "Alert"
         }
     }
 
-    val eyesColor = remember(metrics) {
+    val eyesColor = remember(metrics, isDrivingActive, isPiCameraMode, isDrowsyNow) {
         when {
-            metrics?.drowsy == true -> Color(0xFFFF6B6B)
-            metrics != null -> Color(0xFF4CD964)
+            !isDrivingActive -> Color.White
+            isDrowsyNow -> Color(0xFFFF6B6B)
+            isPiCameraMode || metrics != null -> Color(0xFF4CD964)
             else -> Color.White
         }
     }
 
-    val headText = remember(metrics, isDrivingActive) {
-        metrics?.headPoseLabel ?: if (isDrivingActive) "Calibrating…" else "--"
+    val headText = remember(metrics, isDrivingActive, isPiCameraMode, isExternalDrowsyActive) {
+        when {
+            !isDrivingActive -> "--"
+            isPiCameraMode -> if (isExternalDrowsyActive) "Fatigue" else "Forward"
+            metrics?.headPoseLabel != null -> metrics!!.headPoseLabel
+            else -> "Calibrating…"
+        }
     }
 
     Row(
@@ -543,11 +582,13 @@ private fun LiveStatusBanner(
     detectionViewModel: DetectionViewModel,
     sessionState: DrivingSessionState,
     isDrivingActive: Boolean,
+    isExternalDrowsyActive: Boolean,
     permissionDenied: Boolean,
     logStatus: LocalLogStatus,
     statusMessage: String?
 ) {
     val monitorFrame by detectionViewModel.monitorFrame.collectAsState()
+    val isDrowsyNow = isExternalDrowsyActive || (monitorFrame?.drowsy == true)
 
     Box(
         modifier = Modifier
@@ -564,14 +605,14 @@ private fun LiveStatusBanner(
                 permissionDenied -> "Camera permission is required to start monitoring."
                 logStatus == LocalLogStatus.Failed ->
                     statusMessage ?: "Couldn't start the session."
-                isDrivingActive && monitorFrame == null -> "Session Active - Calibrating…"
-                isDrivingActive && monitorFrame?.drowsy == true -> "Session Active - Drowsiness Detected"
+                isDrivingActive && isDrowsyNow -> "Session Active - Drowsiness Detected"
+                isDrivingActive && monitorFrame == null && !isExternalDrowsyActive -> "Session Active - Monitoring…"
                 isDrivingActive -> "Session Active - Monitoring…"
                 else -> "Readings Unavailable"
             },
             color = when {
                 logStatus == LocalLogStatus.Failed || permissionDenied -> Color(0xFFFF6B6B)
-                isDrivingActive && monitorFrame?.drowsy == true -> Color(0xFFFF6B6B)
+                isDrivingActive && isDrowsyNow -> Color(0xFFFF6B6B)
                 isDrivingActive -> Color(0xFF4CD964)
                 else -> Color.White.copy(alpha = 0.7f)
             },

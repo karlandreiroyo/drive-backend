@@ -92,11 +92,12 @@ class HeuristicDriverMonitor : DriverMonitor {
 
         val leftOpen = face.leftEyeOpenProbability ?: 1f
         val rightOpen = face.rightEyeOpenProbability ?: 1f
-        val avgEyeOpen = (leftOpen + rightOpen) / 2f
-        val eyeClosureRatio = (1f - avgEyeOpen).coerceIn(0f, 1f)
+        // Gamitin ang minimum openness para kahit isang mata lang ang nakapikit ay ma-detect agad
+        val minEyeOpen = minOf(leftOpen, rightOpen)
+        val eyeClosureRatio = (1f - minEyeOpen).coerceIn(0f, 1f)
 
         // Blink detection (mabilis na pikit-mulat 80ms - 650ms)
-        val isEyeClosedNow = avgEyeOpen < EYE_CLOSED_PROB_THRESHOLD
+        val isEyeClosedNow = minEyeOpen < EYE_CLOSED_PROB_THRESHOLD
         if (isEyeClosedNow && !wasEyeClosed) {
             eyesClosedSinceMs = now
         } else if (!isEyeClosedNow && wasEyeClosed) {
@@ -120,7 +121,7 @@ class HeuristicDriverMonitor : DriverMonitor {
             null
         }
 
-        // 1. Drowsiness / Microsleep: nakapikit nang tuloy-tuloy >= 1.8 seconds
+        // 1. Drowsiness / Microsleep: kahit 1 mata lang ay nakapikit nang >= 1.5 seconds
         val closedForMs = if (isEyeClosedNow && eyesClosedSinceMs > 0L) now - eyesClosedSinceMs else 0L
         val drowsy = closedForMs >= DROWSY_HOLD_MS
         val drowsinessConfidence = if (drowsy) {
@@ -209,7 +210,7 @@ class HeuristicDriverMonitor : DriverMonitor {
         const val MIN_TRACK_MS = 8_000L
 
         const val EYE_CLOSED_PROB_THRESHOLD = 0.35f
-        const val DROWSY_HOLD_MS = 1_800L
+        const val DROWSY_HOLD_MS = 1_500L
         const val DROWSY_COOLDOWN_MS = 3_000L
 
         const val YAWN_MAR_THRESHOLD = 0.38f
