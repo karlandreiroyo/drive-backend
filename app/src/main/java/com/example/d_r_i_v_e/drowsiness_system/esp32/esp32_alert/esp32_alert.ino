@@ -23,6 +23,10 @@ const int CLOUD_HTTP_TIMEOUT_MS = 2500;
 
 WebServer server(80);
 
+// Persistent na TLS client: iwas handshake sa bawat poll (mabagal at nagba-block sa web server)
+WiFiClientSecure cloudClient;
+HTTPClient cloudHttp;
+
 // ---- Hardware Pins ----
 const int motorPins[6] = {4, 13, 14, 18, 19, 21};
 const int MOTOR_IN_A = 22;
@@ -315,14 +319,13 @@ void handleNotFound() {
 void pollCloudflareRelay() {
   if (WiFi.status() != WL_CONNECTED || millis() < bootFinishedAt) return;
 
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  HTTPClient http;
+  cloudClient.setInsecure();
+  HTTPClient &http = cloudHttp;
+  http.setReuse(true);
   http.setConnectTimeout(CLOUD_HTTP_TIMEOUT_MS);
   http.setTimeout(CLOUD_HTTP_TIMEOUT_MS);
 
-  if (http.begin(client, CLOUD_STATUS_URL)) {
+  if (http.begin(cloudClient, CLOUD_STATUS_URL)) {
     int httpCode = http.GET();
 
     if (httpCode == 200) {
@@ -384,6 +387,7 @@ void pollCloudflareRelay() {
       }
     } else {
       Serial.printf("--> CLOUD RELAY: HTTP %d\n", httpCode);
+      if (httpCode <= 0) cloudClient.stop(); // sira ang koneksyon: mag-reconnect sa susunod na poll
     }
 
     http.end();
