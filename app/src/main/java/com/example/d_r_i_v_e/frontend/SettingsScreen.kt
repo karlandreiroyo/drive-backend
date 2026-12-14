@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -83,12 +84,30 @@ fun SettingsScreen(
     var isTestingAlert by remember { mutableStateOf(false) }
     var statusNote by remember { mutableStateOf<String?>(null) }
 
-    // Load current saved settings from Cloudflare / ESP32 on screen open
-    LaunchedEffect(isHardwareConnected) {
-        Esp32Service.getAlertStrength().onSuccess { cfg ->
-            motorIntensity = cfg.motorIntensity.toFloat()
-            buzzerVolume = cfg.buzzerVolume.toFloat()
-            buzzerTone = cfg.buzzerTone.toFloat()
+    // ---- SARILING POLLING NG ESP32 STATUS ----
+    // Kada 2.5s. Nagre-restart agad kapag nagbago ang refreshTick (hal. pag nag-save ng URL).
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var polledConnected by remember { mutableStateOf<Boolean?>(null) }
+
+    LaunchedEffect(refreshTick) {
+        while (true) {
+            val s = Esp32Service.checkStatus()
+            polledConnected = s.online && s.esp32Connected
+            delay(2_500L)
+        }
+    }
+
+    // Ang polled na value ang masusunod; ang galing sa parent ay fallback lang habang wala pang unang resulta
+    val connected = polledConnected ?: isHardwareConnected
+
+    // I-load ang saved strength tuwing nagiging connected
+    LaunchedEffect(connected) {
+        if (connected) {
+            Esp32Service.getAlertStrength().onSuccess { cfg ->
+                motorIntensity = cfg.motorIntensity.toFloat()
+                buzzerVolume = cfg.buzzerVolume.toFloat()
+                buzzerTone = cfg.buzzerTone.toFloat()
+            }
         }
     }
 
@@ -133,9 +152,9 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(20.dp))
-                        .background(if (isHardwareConnected) Color(0xFF0A2E1A) else Color(0xFF4A4A4C))
+                        .background(if (connected) Color(0xFF0A2E1A) else Color(0xFF4A4A4C))
                         .then(
-                            if (isHardwareConnected)
+                            if (connected)
                                 Modifier.border(1.dp, Color(0xFF4CD964), RoundedCornerShape(20.dp))
                             else
                                 Modifier
@@ -150,14 +169,14 @@ fun SettingsScreen(
                     Icon(
                         imageVector = Icons.Filled.Wifi,
                         contentDescription = "Hardware status",
-                        tint = if (isHardwareConnected) Color(0xFF4CD964) else Color.White.copy(alpha = 0.9f),
+                        tint = if (connected) Color(0xFF4CD964) else Color.White.copy(alpha = 0.9f),
                         modifier = Modifier.size(40.dp)
                     )
                     Spacer(modifier = Modifier.width(16.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isHardwareConnected) "ESP32 Connected" else "ESP32 Offline",
-                            color = if (isHardwareConnected) Color(0xFF4CD964) else Color(0xFFFF6B6B),
+                            text = if (connected) "ESP32 Connected" else "ESP32 Offline",
+                            color = if (connected) Color(0xFF4CD964) else Color(0xFFFF6B6B),
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -237,7 +256,7 @@ fun SettingsScreen(
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                if (!isHardwareConnected) {
+                                if (!connected) {
                                     Text(
                                         text = "ESP32 is OFFLINE. Connect device to apply and test settings live.",
                                         color = Color(0xFFFF6B6B),
@@ -252,7 +271,7 @@ fun SettingsScreen(
                                     valueText = "${((motorIntensity / 255f) * 100).roundToInt()}% (${motorIntensity.roundToInt()}/255)",
                                     value = motorIntensity,
                                     valueRange = 0f..255f,
-                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    enabled = connected && !isSavingConfig,
                                     onValueChange = { motorIntensity = it }
                                 )
 
@@ -262,7 +281,7 @@ fun SettingsScreen(
                                     valueText = "${((buzzerVolume / 255f) * 100).roundToInt()}% (${buzzerVolume.roundToInt()}/255)",
                                     value = buzzerVolume,
                                     valueRange = 0f..255f,
-                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    enabled = connected && !isSavingConfig,
                                     onValueChange = { buzzerVolume = it }
                                 )
 
@@ -272,7 +291,7 @@ fun SettingsScreen(
                                     valueText = "${buzzerTone.roundToInt()} Hz",
                                     value = buzzerTone,
                                     valueRange = 500f..5000f,
-                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    enabled = connected && !isSavingConfig,
                                     onValueChange = { buzzerTone = it }
                                 )
 
@@ -317,7 +336,7 @@ fun SettingsScreen(
                                                 }
                                             }
                                         },
-                                        enabled = isHardwareConnected && !isSavingConfig,
+                                        enabled = connected && !isSavingConfig,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(44.dp),
@@ -364,7 +383,7 @@ fun SettingsScreen(
                                                 isTestingAlert = false
                                             }
                                         },
-                                        enabled = isHardwareConnected && !isTestingAlert && !isSavingConfig,
+                                        enabled = connected && !isTestingAlert && !isSavingConfig,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(44.dp),
@@ -485,6 +504,8 @@ fun SettingsScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         Esp32Service.setBaseUrl(context, esp32UrlInput.trim())
+                        polledConnected = null   // ipakitang "checking" muna
+                        refreshTick++            // agad mag-check gamit ang bagong URL
                         showEsp32Dialog = false
                     }) {
                         Text(text = "Save", color = Color(0xFF4CD964), fontWeight = FontWeight.SemiBold)

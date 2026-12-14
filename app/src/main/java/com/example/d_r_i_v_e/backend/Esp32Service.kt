@@ -27,7 +27,9 @@ object Esp32Service {
     private const val KEY_BASE_URL = "esp32_base_url"
     const val CLOUD_RELAY_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev"
     const val DEFAULT_BASE_URL = CLOUD_RELAY_URL
-    private const val HEARTBEAT_TIMEOUT_MS = 15_000L
+
+    // Kapag lumampas ng 8 segundo mula sa huling heartbeat ng ESP32 -> OFFLINE
+    private const val HEARTBEAT_TIMEOUT_MS = 8_000L
 
     val isAlertActive = AtomicBoolean(false)
 
@@ -49,7 +51,7 @@ object Esp32Service {
             .build()
     }
 
-    // 5-second timeout client for Cloud relay (handles HTTPS handshake + Cloudflare KV latency)
+    // 5-second timeout client for Cloud relay (handles HTTPS handshake + Cloudflare latency)
     private val cloudClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -107,6 +109,13 @@ object Esp32Service {
         return trimmed.trimEnd('/')
     }
 
+    /**
+     * Sinusuri kung buhay pa ang ESP32.
+     *
+     * Cloud mode: binabasa ang /status ng Worker at ikinukumpara ang lastSeen
+     * sa ORAS NG SERVER (serverTime o Date header), hindi sa oras ng phone,
+     * para hindi maapektuhan ng clock skew.
+     */
     suspend fun checkStatus(): HardwareStatus = withContext(Dispatchers.IO) {
         val baseUrl = getBaseUrl()
         val isCloud = isCloudRelay(baseUrl)
@@ -127,13 +136,16 @@ object Esp32Service {
 
         try {
             activeClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty().trim()
+                Log.d(TAG, "GET $targetUrl -> HTTP ${response.code} body=$body")
+
                 if (!response.isSuccessful) {
                     val reason = "HTTP ${response.code}: ${response.message.ifBlank { "Error" }}"
                     Log.w(TAG, "ESP32 health check HTTP error: $reason")
                     return@withContext disconnected(reason)
                 }
 
-                val body = response.body?.string().orEmpty().trim()
+                // Local mode: kung nakasagot ang ESP32 mismo, buhay siya
                 if (!isCloud) {
                     return@withContext HardwareStatus(
                         online = true,
@@ -150,18 +162,46 @@ object Esp32Service {
 
                 val json = JSONObject(body)
                 val deviceObj = json.optJSONObject("device")
+
                 val reportedConnected = json.optBoolean("esp32Connected", false) ||
                         (deviceObj?.optBoolean("esp32Connected", false) == true)
-                val lastSeen = maxOf(
+
+                // lastSeen: gawing milliseconds kung nasa segundo ang galing sa Worker
+                var lastSeen = maxOf(
                     json.optLong("esp32LastSeen", 0L),
                     json.optLong("lastSeen", 0L),
                     deviceObj?.optLong("lastSeen", 0L) ?: 0L
                 )
-                val ageMs = if (lastSeen > 0L) System.currentTimeMillis() - lastSeen else Long.MAX_VALUE
-                // Allow small clock skew (-10s) up to HEARTBEAT_TIMEOUT_MS (15s)
-                val isFresh = lastSeen > 0L && ageMs in -10_000L..HEARTBEAT_TIMEOUT_MS
+                if (lastSeen in 1 until 10_000_000_000L) lastSeen *= 1000L
 
-                if (reportedConnected || isFresh) {
+                // Oras ng SERVER ang gamitin, hindi ng phone (iwas clock skew)
+                var serverNow = json.optLong("serverTime", 0L)
+                if (serverNow in 1 until 10_000_000_000L) serverNow *= 1000L
+                if (serverNow <= 0L) {
+                    serverNow = response.headers.getDate("Date")?.time
+                        ?: System.currentTimeMillis()
+                }
+
+                // Kung ang Worker mismo ang nag-compute ng age, iyon ang pagkatiwalaan
+                val ageMs: Long? = when {
+                    json.has("esp32AgeMs") -> json.optLong("esp32AgeMs")
+                    lastSeen > 0L -> serverNow - lastSeen
+                    else -> null
+                }
+
+                val connected = when {
+                    ageMs != null -> ageMs in -5_000L..HEARTBEAT_TIMEOUT_MS
+                    json.has("esp32Online") -> json.optBoolean("esp32Online", false)
+                    else -> reportedConnected
+                }
+
+                Log.d(
+                    TAG,
+                    "parsed: reportedConnected=$reportedConnected lastSeen=$lastSeen " +
+                            "serverNow=$serverNow ageMs=$ageMs -> connected=$connected"
+                )
+
+                if (connected) {
                     HardwareStatus(
                         online = true,
                         esp32Connected = true,
@@ -170,14 +210,14 @@ object Esp32Service {
                         message = null
                     )
                 } else {
-                    disconnected("ESP32 heartbeat timeout (>15s)")
+                    disconnected("ESP32 heartbeat timeout (age=${ageMs}ms)")
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val reason = formatError(e, baseUrl)
-            Log.w(TAG, "ESP32 health check failed: $reason")
+            Log.w(TAG, "ESP32 health check failed: $reason", e)
             disconnected(reason)
         }
     }
