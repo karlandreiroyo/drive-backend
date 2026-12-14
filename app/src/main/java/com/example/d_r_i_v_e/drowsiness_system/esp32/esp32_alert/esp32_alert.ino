@@ -11,7 +11,8 @@
 WiFiMulti wifiMulti;
 
 // ---- Cloudflare Relay URL ----
-const char* CLOUD_STATUS_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/status";
+const char* CLOUD_STATUS_URL =
+        "https://drive-app-relay.webcam-cloud-server.workers.dev/status?source=esp32";
 const unsigned long CLOUD_POLL_INTERVAL_MS = 350;
 const int CLOUD_HTTP_TIMEOUT_MS = 1200;
 
