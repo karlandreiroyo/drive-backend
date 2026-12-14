@@ -110,6 +110,22 @@ object Esp32Service {
     }
 
     /**
+     * Ginagawang malinaw na error ang sagot ng Worker.
+     * Kung JSON na may "error" field (hal. {"ok":false,"error":"KV put() limit exceeded..."}),
+     * iyon ang ipapakita. Kung hindi, ang unang bahagi ng body.
+     */
+    private fun httpError(code: Int, body: String): IOException {
+        val detail = try {
+            val j = JSONObject(body.trim())
+            j.optString("error").ifBlank { body.trim() }
+        } catch (e: Exception) {
+            body.trim()
+        }.take(160)
+        Log.w(TAG, "HTTP $code body=$body")
+        return IOException(if (detail.isBlank()) "HTTP $code" else "HTTP $code: $detail")
+    }
+
+    /**
      * Sinusuri kung buhay pa ang ESP32.
      *
      * Cloud mode: binabasa ang /status ng Worker at ikinukumpara ang lastSeen
@@ -184,7 +200,7 @@ object Esp32Service {
 
                 // Kung ang Worker mismo ang nag-compute ng age, iyon ang pagkatiwalaan
                 val ageMs: Long? = when {
-                    json.has("esp32AgeMs") -> json.optLong("esp32AgeMs")
+                    json.has("esp32AgeMs") && !json.isNull("esp32AgeMs") -> json.optLong("esp32AgeMs")
                     lastSeen > 0L -> serverNow - lastSeen
                     else -> null
                 }
@@ -251,7 +267,7 @@ object Esp32Service {
                         )
                     )
                 } else {
-                    Result.failure(IOException("HTTP ${response.code}"))
+                    Result.failure(httpError(response.code, body))
                 }
             }
         } catch (e: CancellationException) {
@@ -283,10 +299,11 @@ object Esp32Service {
                 .build()
 
             activeClient.newCall(request).execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
                     Result.success(AlertStrengthConfig(safeMotor, safeVol, safeTone))
                 } else {
-                    Result.failure(IOException("HTTP ${response.code}: ${response.message}"))
+                    Result.failure(httpError(response.code, respBody))
                 }
             }
         } catch (e: CancellationException) {
@@ -314,7 +331,7 @@ object Esp32Service {
                 if (response.isSuccessful) {
                     Result.success(respBody)
                 } else {
-                    Result.failure(IOException("HTTP ${response.code}: ${response.message}"))
+                    Result.failure(httpError(response.code, respBody))
                 }
             }
         } catch (e: CancellationException) {
@@ -351,9 +368,9 @@ object Esp32Service {
                         Log.i(TAG, "ESP32 command ($path, cloud=$isCloud) OK (HTTP ${response.code})")
                         Result.success(body)
                     } else {
-                        val err = "HTTP ${response.code}: ${response.message}"
-                        Log.w(TAG, "ESP32 command ($path) failed: $err")
-                        Result.failure(IOException(err))
+                        val err = httpError(response.code, body)
+                        Log.w(TAG, "ESP32 command ($path) failed: ${err.message}")
+                        Result.failure(err)
                     }
                 }
             } catch (e: CancellationException) {
