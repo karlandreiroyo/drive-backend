@@ -90,9 +90,11 @@ void setOutputs(bool on) {
     for (int i = 0; i < 6; i++) {
       ledcWrite(motorPins[i], motorIntensity);
     }
+
     if (buzzerVolume > 0) {
-      ledcWriteTone(buzzerPin, buzzerTone);
-      ledcWrite(buzzerPin, buzzerVolume);
+      ledcChangeFrequency(buzzerPin, buzzerTone, PWM_RESOLUTION);
+      int duty = map(buzzerVolume, 1, 255, 16, 128);
+      ledcWrite(buzzerPin, duty);
     } else {
       ledcWrite(buzzerPin, 0);
     }
@@ -274,7 +276,6 @@ void pollCloudflareRelay() {
       DeserializationError err = deserializeJson(doc, payload);
 
       if (!err) {
-        // 1. Sync adjustable strength config from Cloudflare
         bool cfgChanged = false;
         if (doc["motorIntensity"].is<int>()) {
           int m = clampInt(doc["motorIntensity"].as<int>(), 0, 255);
@@ -298,7 +299,6 @@ void pollCloudflareRelay() {
           }
         }
 
-        // 2. Sync drowsiness alert state
         bool cloudDrowsy = doc["drowsy"] | false;
         if (cloudDrowsy && !lastCloudDrowsy) {
           Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
@@ -309,7 +309,6 @@ void pollCloudflareRelay() {
         }
         lastCloudDrowsy = cloudDrowsy;
 
-        // 3. Sync 3-second testAlert pulse from Settings
         bool cloudTest = doc["testAlert"] | false;
         if (cloudTest && !lastCloudTest) {
           Serial.println("--> CLOUD RELAY: Test Alert = TRUE");
@@ -381,7 +380,6 @@ void setup() {
 
   loadConfigFromFlash();
 
-  // Attach PWM channels (ESP32 Arduino Core 3.x API)
   ledcAttach(buzzerPin, buzzerTone, PWM_RESOLUTION);
   ledcWrite(buzzerPin, 0);
   for (int i = 0; i < 6; i++) {
@@ -392,7 +390,6 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
-  // Known 2.4 GHz Wi-Fi / Hotspot networks
   wifiMulti.addAP("Dace", "Shin09666741206");
   wifiMulti.addAP("PiCam", "12345678");
   wifiMulti.addAP("Mosh", "09666741206");
@@ -449,7 +446,6 @@ void loop() {
     pollCloudflareRelay();
   }
 
-  // Stop local 2.5s test pulse when elapsed
   if (localTestActive && (long)(now - localTestUntil) >= 0) {
     localTestActive = false;
     if (!alertActive && !lastCloudTest) {
