@@ -1,6 +1,6 @@
 /*
  * ESP32 Drowsiness Alert Controller
- * Serial + Local HTTP + Cloudflare Relay + WiFiMulti + Dynamic PWM + NVS Flash
+ * Safe Factory Defaults on Boot + Brownout Protection + Local HTTP + Cloudflare Relay + WiFiMulti
  */
 
 #include <WiFi.h>
@@ -23,23 +23,13 @@ const int CLOUD_HTTP_TIMEOUT_MS = 2500;
 
 WebServer server(80);
 
-// ---- Hardware Pins (Matched to your exact wiring) ----
-
-// Six motor PWM pins (L298N ENA/ENB)
+// ---- Hardware Pins ----
 const int motorPins[6] = {4, 13, 14, 18, 19, 21};
-
-// Shared L298N direction pins
 const int MOTOR_IN_A = 22;
 const int MOTOR_IN_B = 23;
-
-// Passive Grove buzzer
 const int buzzerPin = 25;
-
-// LEDs
 const int orangeLedPin = 32;
 const int redLedPin = 33;
-
-// Raspberry Pi UART
 const int RX_PIN = 26;
 const int TX_PIN = 27;
 
@@ -47,13 +37,15 @@ const int TX_PIN = 27;
 const int MOTOR_PWM_FREQ = 1000;
 const int MOTOR_PWM_RESOLUTION = 8;
 
-const int BUZZER_PWM_FREQ = 2500;
-const int BUZZER_PWM_RESOLUTION = 8;
+// ---- Safe Factory Default Settings ----
+const int DEFAULT_MOTOR_INTENSITY = 200; // ~78% safe default (prevents brownout)
+const int DEFAULT_BUZZER_VOLUME = 128;   // 50% default
+const int DEFAULT_BUZZER_TONE = 2500;    // 2500 Hz default
+const int MAX_SAFE_MOTOR_PWM = 210;      // Hard cap to avoid ESP32 brownout reset
 
-// ---- Dynamic Alert Strength (Saved in NVS Flash) ----
-int motorIntensity = 200; // 0 - 255
-int buzzerVolume = 128;   // 0 - 255
-int buzzerTone = 2500;    // 500 - 5000 Hz
+int motorIntensity = DEFAULT_MOTOR_INTENSITY;
+int buzzerVolume = DEFAULT_BUZZER_VOLUME;
+int buzzerTone = DEFAULT_BUZZER_TONE;
 
 // ---- Timing constants (milliseconds) ----
 const unsigned long PULSE_ON_MS = 500;
@@ -89,6 +81,19 @@ int clampInt(int val, int minVal, int maxVal) {
   return val;
 }
 
+void resetToSafeDefaults() {
+  motorIntensity = DEFAULT_MOTOR_INTENSITY;
+  buzzerVolume = DEFAULT_BUZZER_VOLUME;
+  buzzerTone = DEFAULT_BUZZER_TONE;
+
+  prefs.begin("drive_cfg", false);
+  prefs.clear();
+  prefs.putInt("motor", motorIntensity);
+  prefs.putInt("buzVol", buzzerVolume);
+  prefs.putInt("buzTone", buzzerTone);
+  prefs.end();
+}
+
 void saveConfigToFlash() {
   prefs.begin("drive_cfg", false);
   prefs.putInt("motor", motorIntensity);
@@ -97,44 +102,29 @@ void saveConfigToFlash() {
   prefs.end();
 }
 
-void loadConfigFromFlash() {
-  prefs.begin("drive_cfg", true);
-  motorIntensity = clampInt(prefs.getInt("motor", 200), 0, 255);
-  buzzerVolume = clampInt(prefs.getInt("buzVol", 128), 0, 255);
-  buzzerTone = clampInt(prefs.getInt("buzTone", 2500), 500, 5000);
-  prefs.end();
-}
-
 // ---------- Hardware Control ----------
 
 void setOutputs(bool on) {
-  // Ensure L298N forward direction is active
   digitalWrite(MOTOR_IN_A, HIGH);
   digitalWrite(MOTOR_IN_B, LOW);
 
-  // Control all six motors together via PWM
+  int safeMotorPwm = clampInt(motorIntensity, 0, MAX_SAFE_MOTOR_PWM);
+
   for (int i = 0; i < 6; i++) {
-    ledcWrite(motorPins[i], on ? motorIntensity : 0);
+    ledcWrite(motorPins[i], on ? safeMotorPwm : 0);
   }
 
-  // Passive Grove buzzer (GPIO 25)
   if (on && buzzerVolume > 0) {
-    ledcChangeFrequency(buzzerPin, buzzerTone, BUZZER_PWM_RESOLUTION);
-    int duty = map(buzzerVolume, 1, 255, 16, 128);
-    ledcWrite(buzzerPin, duty);
+    tone(buzzerPin, buzzerTone);
   } else {
-    ledcWrite(buzzerPin, 0);
+    noTone(buzzerPin);
   }
 }
-
-// ---------- LED Control ----------
 
 void setLEDs(bool on) {
   digitalWrite(orangeLedPin, LOW);
   digitalWrite(redLedPin, on ? HIGH : LOW);
 }
-
-// ---------- Communication ----------
 
 void broadcast(const String &msg) {
   Serial.println(msg);
@@ -147,7 +137,6 @@ void startAlert(bool fromSerial) {
   if (fromSerial) {
     lastCommandTime = millis();
   }
-
   alertFromSerial = fromSerial;
 
   if (!alertActive) {
@@ -157,7 +146,6 @@ void startAlert(bool fromSerial) {
 
     setOutputs(true);
     setLEDs(true);
-
     broadcast("ALERT_ON");
   }
 }
@@ -171,7 +159,6 @@ void stopAlert() {
       setOutputs(false);
       setLEDs(false);
     }
-
     broadcast("ALERT_OFF");
   } else if (!localTestActive && !lastCloudTest) {
     setOutputs(false);
@@ -255,6 +242,12 @@ void handleApiTest() {
   sendJson(200, buildStatusJson());
 }
 
+void handleApiReset() {
+  resetToSafeDefaults();
+  Serial.println("--> HTTP /reset: Restored factory defaults (200 / 128 / 2500Hz)");
+  sendJson(200, buildStatusJson());
+}
+
 void handleApiConfig() {
   if (!server.hasArg("plain")) {
     sendJson(400, "{\"status\":\"error\",\"message\":\"Missing JSON body\"}");
@@ -270,7 +263,7 @@ void handleApiConfig() {
 
   bool changed = false;
   if (doc["motorIntensity"].is<int>()) {
-    int v = clampInt(doc["motorIntensity"].as<int>(), 0, 255);
+    int v = clampInt(doc["motorIntensity"].as<int>(), 0, MAX_SAFE_MOTOR_PWM);
     if (v != motorIntensity) { motorIntensity = v; changed = true; }
   }
   if (doc["buzzerVolume"].is<int>()) {
@@ -327,10 +320,9 @@ void pollCloudflareRelay() {
       DeserializationError err = deserializeJson(doc, payload);
 
       if (!err) {
-        // 1. Sync adjustable strength config from Cloudflare
         bool cfgChanged = false;
         if (doc["motorIntensity"].is<int>()) {
-          int m = clampInt(doc["motorIntensity"].as<int>(), 0, 255);
+          int m = clampInt(doc["motorIntensity"].as<int>(), 0, MAX_SAFE_MOTOR_PWM);
           if (m != motorIntensity) { motorIntensity = m; cfgChanged = true; }
         }
         if (doc["buzzerVolume"].is<int>()) {
@@ -346,12 +338,8 @@ void pollCloudflareRelay() {
           saveConfigToFlash();
           Serial.printf("--> CLOUD SYNC config: motor=%d, buzVol=%d, buzTone=%dHz\n",
                         motorIntensity, buzzerVolume, buzzerTone);
-          if ((alertActive && pulseOn) || localTestActive || lastCloudTest) {
-            setOutputs(true);
-          }
         }
 
-        // 2. Sync drowsiness alert state
         bool cloudDrowsy = doc["drowsy"] | false;
         if (cloudDrowsy && !lastCloudDrowsy) {
           Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
@@ -362,7 +350,6 @@ void pollCloudflareRelay() {
         }
         lastCloudDrowsy = cloudDrowsy;
 
-        // 3. Sync 3-second testAlert pulse from Settings
         bool cloudTest = doc["testAlert"] | false;
         if (cloudTest && !lastCloudTest) {
           Serial.println("--> CLOUD RELAY: Test Alert = TRUE");
@@ -409,6 +396,9 @@ void handleCommand(const String &cmd, bool fromUsb) {
     stopAlert();
   } else if (cmd == "TEST_ALERT") {
     triggerLocalTest();
+  } else if (cmd == "RESET_DEFAULTS") {
+    resetToSafeDefaults();
+    Serial.println("Factory defaults restored (200 / 128 / 2500Hz).");
   } else if (cmd.length() > 0) {
     Serial.println("UNKNOWN_CMD: " + cmd);
   }
@@ -420,11 +410,9 @@ void readPort(Stream &port, String &buffer, bool fromUsb) {
 
     if (c == '\n') {
       buffer.trim();
-
       if (buffer.length() > 0) {
         handleCommand(buffer, fromUsb);
       }
-
       buffer = "";
     } else if (c != '\r') {
       if (buffer.length() < MAX_LINE_LEN) {
@@ -444,46 +432,30 @@ void setup() {
 
   Serial2.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
 
-  loadConfigFromFlash();
+  // Always start with safe factory defaults (200 / 128 / 2500Hz)
+  resetToSafeDefaults();
 
-  // L298N direction pins
   pinMode(MOTOR_IN_A, OUTPUT);
   pinMode(MOTOR_IN_B, OUTPUT);
-
-  // All motors rotate in the same direction
   digitalWrite(MOTOR_IN_A, HIGH);
   digitalWrite(MOTOR_IN_B, LOW);
 
-  // Attach PWM to all six motor enable pins
   for (int i = 0; i < 6; i++) {
-    ledcAttach(
-            motorPins[i],
-            MOTOR_PWM_FREQ,
-            MOTOR_PWM_RESOLUTION
-    );
+    ledcAttach(motorPins[i], MOTOR_PWM_FREQ, MOTOR_PWM_RESOLUTION);
     ledcWrite(motorPins[i], 0);
   }
 
-  // Passive Grove buzzer PWM (GPIO 25)
-  ledcAttach(
-          buzzerPin,
-          buzzerTone,
-          BUZZER_PWM_RESOLUTION
-  );
-  ledcWrite(buzzerPin, 0);
+  pinMode(buzzerPin, OUTPUT);
+  noTone(buzzerPin);
 
-  // LED setup
   pinMode(orangeLedPin, OUTPUT);
   pinMode(redLedPin, OUTPUT);
-
   digitalWrite(orangeLedPin, LOW);
   digitalWrite(redLedPin, LOW);
 
-  // WiFi
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
-  // Existing WiFiMulti networks
   wifiMulti.addAP("Dace", "Shin09666741206");
   wifiMulti.addAP("PiCam", "12345678");
   wifiMulti.addAP("Mosh", "09666741206");
@@ -491,11 +463,12 @@ void setup() {
   Serial.println("Scanning for available Wi-Fi networks...");
   wifiMulti.run();
 
-  // HTTP routes (Local Wi-Fi + Settings Config & Test)
   server.on("/", handleRoot);
   server.on("/alert", handleApiAlert);
   server.on("/clear", handleApiClear);
   server.on("/status", handleApiStatus);
+  server.on("/reset", HTTP_GET, handleApiReset);
+  server.on("/reset", HTTP_POST, handleApiReset);
   server.on("/test", HTTP_GET, handleApiTest);
   server.on("/test", HTTP_POST, handleApiTest);
   server.on("/test", HTTP_OPTIONS, handleOptions);
@@ -507,10 +480,9 @@ void setup() {
   server.begin();
 
   lastCommandTime = millis();
-
   broadcast("READY");
 
-  Serial.printf("ESP32 alert controller ready (Motor PWM + Grove Buzzer GPIO25 + NVS: motor=%d, buzVol=%d, buzTone=%dHz).\n",
+  Serial.printf("ESP32 alert controller ready (Default safe settings: motor=%d, buzVol=%d, buzTone=%dHz).\n",
                 motorIntensity, buzzerVolume, buzzerTone);
 }
 
@@ -524,7 +496,6 @@ void loop() {
 
   unsigned long now = millis();
 
-  // WiFi reconnection
   if (WiFi.status() != WL_CONNECTED &&
       now - lastWifiRetry >= WIFI_RETRY_MS) {
     lastWifiRetry = now;
@@ -536,10 +507,8 @@ void loop() {
   if (connected && !wifiWasConnected) {
     Serial.print("Wi-Fi connected to: ");
     Serial.println(WiFi.SSID());
-
     Serial.print("Local IP: http://");
     Serial.println(WiFi.localIP());
-
     Serial.print("Polling Cloudflare Relay: ");
     Serial.println(CLOUD_STATUS_URL);
   } else if (!connected && wifiWasConnected) {
@@ -548,14 +517,12 @@ void loop() {
 
   wifiWasConnected = connected;
 
-  // Cloudflare polling
   if (connected &&
       now - lastCloudPoll >= CLOUD_POLL_INTERVAL_MS) {
     lastCloudPoll = now;
     pollCloudflareRelay();
   }
 
-  // Stop local 2.5s test pulse when elapsed
   if (localTestActive && (long)(now - localTestUntil) >= 0) {
     localTestActive = false;
     if (!alertActive && !lastCloudTest) {
@@ -565,7 +532,6 @@ void loop() {
     Serial.println("--> TEST_ALERT_OFF");
   }
 
-  // Alert pulsing
   if (alertActive && !localTestActive && !lastCloudTest) {
     unsigned long interval = pulseOn ? PULSE_ON_MS : PULSE_OFF_MS;
 
@@ -577,7 +543,6 @@ void loop() {
       setLEDs(pulseOn);
     }
 
-    // Existing serial failsafe
     if (alertFromSerial &&
         now - lastCommandTime >= FAILSAFE_TIMEOUT_MS) {
       failSafeStop("FAILSAFE_TIMEOUT");
