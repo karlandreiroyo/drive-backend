@@ -1,7 +1,7 @@
 import { env } from '../config/env.js';
 import type { AlertCategory, EmergencyIncident } from './emailService.js';
 
-const SEMAPHORE_API_URL = 'https://api.semaphore.co/api/v4/messages';
+const IPROG_SMS_API_URL = 'https://sms.iprogtech.com/api/v1/sms_messages';
 
 /** Cooldown per recipient: 5 seconds */
 const COOLDOWN_MS = 5 * 1000;
@@ -20,20 +20,29 @@ function severityLabel(confidence: number): string {
     return 'Low';
 }
 
+/**
+ * Normalizes Philippine mobile numbers into 639XXXXXXXXX format required by iProg SMS API.
+ */
 function normalizePhilippineNumber(raw: string): string {
     const cleaned = raw.replace(/[\s()-]/g, '').trim();
     if (cleaned.startsWith('+639') && cleaned.length === 13) {
-        return '0' + cleaned.slice(3);
+        return cleaned.slice(1); // +639XXXXXXXXX -> 639XXXXXXXXX
+    }
+    if (cleaned.startsWith('09') && cleaned.length === 11) {
+        return '63' + cleaned.slice(1); // 09XXXXXXXXX -> 639XXXXXXXXX
     }
     return cleaned;
 }
 
 export function isEmergencySmsConfigured(): boolean {
-    return Boolean(process.env.SEMAPHORE_API_KEY || (env as Record<string, unknown>).semaphoreApiKey);
+    return Boolean(
+        process.env.IPROG_API_TOKEN ||
+        (env as Record<string, unknown>).iprogApiToken
+    );
 }
 
 /**
- * Formats a concise emergency SMS alert for Semaphore delivery.
+ * Formats a concise emergency SMS alert for iProg delivery.
  */
 export function buildEmergencySmsText(
     driverName: string | null,
@@ -67,20 +76,17 @@ export async function sendEmergencyIncidentSms(
     driverName: string | null,
     incidents: EmergencyIncident[]
 ): Promise<boolean> {
-    const apiKey =
-        process.env.SEMAPHORE_API_KEY ||
-        String((env as Record<string, unknown>).semaphoreApiKey || '');
-    const senderName = (
-        process.env.SEMAPHORE_SENDER_NAME ||
-        String((env as Record<string, unknown>).semaphoreSenderName || '')
+    const apiToken = (
+        process.env.IPROG_API_TOKEN ||
+        String((env as Record<string, unknown>).iprogApiToken || '')
     ).trim();
 
-    if (!apiKey || incidents.length === 0) return false;
+    if (!apiToken || incidents.length === 0) return false;
 
     const validNumbers = [...new Set(
         recipients
             .map((num) => normalizePhilippineNumber(String(num || '')))
-            .filter((num) => /^(09\d{9}|639\d{9})$/.test(num))
+            .filter((num) => /^639\d{9}$/.test(num))
     )];
 
     if (validNumbers.length === 0) return false;
@@ -101,36 +107,45 @@ export async function sendEmergencyIncidentSms(
     }
 
     const message = buildEmergencySmsText(driverName, incidents);
+    let anySucceeded = false;
 
-    try {
-        const params = new URLSearchParams();
-        params.append('apikey', apiKey);
-        params.append('number', readyNumbers.join(','));
-        params.append('message', message);
-        if (senderName) {
-            params.append('sendername', senderName);
+    for (const phoneNumber of readyNumbers) {
+        try {
+            const res = await fetch(IPROG_SMS_API_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                },
+                body: JSON.stringify({
+                    api_token: apiToken,
+                    phone_number: phoneNumber,
+                    message,
+                }),
+            });
+
+            const responseText = await res.text();
+            let parsedStatus: number | undefined;
+            try {
+                const parsed = JSON.parse(responseText) as { status?: number };
+                parsedStatus = parsed.status;
+            } catch {
+                // Non-JSON response fallback
+            }
+
+            if (!res.ok || (parsedStatus !== undefined && parsedStatus !== 200)) {
+                console.error(`[emergencySms] iProg HTTP/API error for ${phoneNumber}:`, res.status, responseText);
+                lastSentAt.delete(phoneNumber);
+                continue;
+            }
+
+            anySucceeded = true;
+            console.log(`[emergencySms] Sent ${incidents.length} alert incident(s) to ${phoneNumber}: ${responseText}`);
+        } catch (error) {
+            console.error(`[emergencySms] iProg request failed for ${phoneNumber}:`, error);
+            lastSentAt.delete(phoneNumber);
         }
-
-        const res = await fetch(SEMAPHORE_API_URL, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: params.toString(),
-        });
-
-        const responseText = await res.text();
-        if (!res.ok) {
-            console.error('[emergencySms] Semaphore HTTP error:', res.status, responseText);
-            for (const num of readyNumbers) lastSentAt.delete(num);
-            return false;
-        }
-
-        console.log(`[emergencySms] Sent ${incidents.length} alert incident(s) to ${readyNumbers.join(', ')}: ${responseText}`);
-        return true;
-    } catch (error) {
-        console.error('[emergencySms] Semaphore request failed:', error);
-        for (const num of readyNumbers) lastSentAt.delete(num);
-        return false;
     }
+
+    return anySucceeded;
 }
