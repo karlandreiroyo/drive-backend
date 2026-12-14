@@ -6,8 +6,8 @@ const router: Router = Router();
 
 // A heartbeat is ephemeral ("is the node online right now?"), so the latest
 // status per user lives in memory rather than a database table. If the server
-// restarts the map is empty and the app shows DISCONNECTED until the next
-// heartbeat (~2 s) arrives, which is the correct behaviour.
+// restarts the map is empty and the app shows OFFLINE until the next
+// heartbeat arrives, which is the correct behaviour.
 interface DeviceStatus {
     userId: string;
     esp32Connected: boolean;
@@ -20,13 +20,15 @@ interface DeviceStatus {
 
 const latestByUser = new Map<string, DeviceStatus>();
 
-// The Pi heartbeats every ~2 s; treat the node as offline after ~3 missed beats.
-const STALE_AFTER_MS = 7000;
+// Strict 5-second timeout: mark offline if no heartbeat is received within 5s.
+const STALE_AFTER_MS = 5000;
 const FIELD_MAX_LENGTH = 64;
 
 // Pi -> backend. Protected by a shared secret (DEVICE_API_KEY) so arbitrary
 // callers cannot spoof a driver's hardware status. Keyed by the user's UUID.
 router.post('/device/heartbeat', (req: Request, res: Response): Response => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
     if (!env.deviceApiKey) {
         return res.status(503).json({
             success: false,
@@ -73,17 +75,23 @@ router.post('/device/heartbeat', (req: Request, res: Response): Response => {
 
 // Phone -> backend. The logged-in driver reads only their own node's status.
 router.get('/device/status', requireAuth, (req: AuthenticatedRequest, res: Response): Response => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+
     const userId = String(req.auth?.userId ?? '').trim();
     if (!userId) {
         return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
 
     const entry = latestByUser.get(userId);
-    const online = !!entry && Date.now() - entry.lastSeen <= STALE_AFTER_MS;
+    const now = Date.now();
+    const online = !!entry && (now - entry.lastSeen) < STALE_AFTER_MS;
 
     return res.json({
         success: true,
         online,
+        esp32Connected: online && entry ? entry.esp32Connected : false,
+        lastSeen: entry?.lastSeen ?? 0,
         device: online && entry
             ? {
                 esp32Connected: entry.esp32Connected,

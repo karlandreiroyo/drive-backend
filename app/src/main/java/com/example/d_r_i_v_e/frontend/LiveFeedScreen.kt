@@ -85,14 +85,34 @@ fun LiveFeedScreen(
     val logStatus by detectionViewModel.logStatus.collectAsState()
     val statusMessage by detectionViewModel.statusMessage.collectAsState()
 
+    val isEsp32Online = hardwareStatus.esp32Connected
+
     var cloudflareDrowsyActive by remember { mutableStateOf(false) }
     var cloudflareAlertLabel by remember { mutableStateOf("Eyes Closed") }
+    var isSessionPausedByHardware by remember { mutableStateOf(false) }
 
-    val pi = rememberPiCamera(isDrivingActive)
+    val pi = rememberPiCamera(isDrivingActive && isEsp32Online)
+
+    // Kapag nag-OFFLINE ang ESP32: i-clear ang lumang alert/readings at i-pause kung may active session
+    LaunchedEffect(isEsp32Online, isDrivingActive) {
+        if (!isEsp32Online) {
+            cloudflareDrowsyActive = false
+            if (isDrivingActive && !isSessionPausedByHardware) {
+                isSessionPausedByHardware = true
+                Toast.makeText(
+                    context,
+                    "Warning: ESP32 went OFFLINE. Driving session paused.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else if (isSessionPausedByHardware) {
+            isSessionPausedByHardware = false
+        }
+    }
 
     // Direct polling sa drive-app-relay habang naka-Pi Camera / Cloudflare mode
-    LaunchedEffect(isDrivingActive, pi.enabled.value) {
-        if (!isDrivingActive || !pi.enabled.value) {
+    LaunchedEffect(isDrivingActive, pi.enabled.value, isEsp32Online) {
+        if (!isDrivingActive || !pi.enabled.value || !isEsp32Online) {
             cloudflareDrowsyActive = false
             return@LaunchedEffect
         }
@@ -106,6 +126,7 @@ fun LiveFeedScreen(
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Cache-Control", "no-store")
                     doOutput = true
                     connectTimeout = 2000
                     readTimeout = 2000
@@ -132,6 +153,8 @@ fun LiveFeedScreen(
                     try {
                         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                             requestMethod = "GET"
+                            useCaches = false
+                            setRequestProperty("Cache-Control", "no-store, no-cache, must-revalidate")
                             connectTimeout = 2000
                             readTimeout = 2000
                         }
@@ -163,7 +186,8 @@ fun LiveFeedScreen(
         }
     }
 
-    val isExternalDrowsyActive = hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive
+    val isExternalDrowsyActive = isEsp32Online && !isSessionPausedByHardware &&
+            (hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive)
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
@@ -188,7 +212,7 @@ fun LiveFeedScreen(
         hasCameraPermission = granted
         permissionDenied = !granted
         Log.d("LiveFeedScreen", "Camera permission granted=$granted")
-        if (granted) detectionViewModel.startSession()
+        if (granted && isEsp32Online) detectionViewModel.startSession()
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -201,15 +225,20 @@ fun LiveFeedScreen(
         }
     }
 
-    LaunchedEffect(isDrivingActive) {
-        if (!isDrivingActive) {
+    LaunchedEffect(isDrivingActive, isEsp32Online) {
+        if (!isDrivingActive || !isEsp32Online) {
             yawnCount = 0
             showFatigueWarning = false
+            showAlert = false
+            alertEvent = null
+            if (!isDrivingActive) {
+                isSessionPausedByHardware = false
+            }
         }
     }
 
-    LaunchedEffect(lastEvent, isDrivingActive) {
-        if (!isDrivingActive || lastEvent == null) {
+    LaunchedEffect(lastEvent, isDrivingActive, isEsp32Online) {
+        if (!isDrivingActive || !isEsp32Online || isSessionPausedByHardware || lastEvent == null) {
             if (!isExternalDrowsyActive) {
                 showAlert = false
                 alertEvent = null
@@ -293,7 +322,7 @@ fun LiveFeedScreen(
                     }
 
                     // Pi Camera Bar (Switch)
-                    PiCameraBar(handle = pi, isDrivingActive = isDrivingActive)
+                    PiCameraBar(handle = pi, isDrivingActive = isDrivingActive && isEsp32Online)
 
                     // Camera Preview Box: Pi Camera Main Stream or Phone Camera Preview
                     Box(
@@ -309,12 +338,14 @@ fun LiveFeedScreen(
                                 handle = pi,
                                 modifier = Modifier.fillMaxSize()
                             )
-                            LiveBadge(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(8.dp)
-                            )
-                        } else if (isDrivingActive && hasCameraPermission) {
+                            if (pi.state.isPlaying && isEsp32Online) {
+                                LiveBadge(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(8.dp)
+                                )
+                            }
+                        } else if (isDrivingActive && isEsp32Online && !isSessionPausedByHardware && hasCameraPermission) {
                             CameraPreview(
                                 onSurfaceChanged = onPreviewSurfaceChanged,
                                 modifier = Modifier.fillMaxSize()
@@ -344,7 +375,7 @@ fun LiveFeedScreen(
                             }
                         }
 
-                        // ESP32 Status badge
+                        // ESP32 Status badge (Red OFFLINE by default until heartbeat confirmed)
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -359,24 +390,26 @@ fun LiveFeedScreen(
                                     .size(6.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (hardwareStatus.esp32Connected) Color(0xFF4CD964)
+                                        if (isEsp32Online) Color(0xFF4CD964)
                                         else Color(0xFFFF6B6B)
                                     )
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = if (hardwareStatus.esp32Connected) "ESP32: CONNECTED" else "ESP32: DISCONNECTED",
-                                color = if (hardwareStatus.esp32Connected) Color(0xFF4CD964)
+                                text = if (isEsp32Online) "ESP32: CONNECTED" else "ESP32: OFFLINE",
+                                color = if (isEsp32Online) Color(0xFF4CD964)
                                 else Color(0xFFFF6B6B),
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
 
-                        // Metrics overlay sa ibabang bahagi ng camera box (synced sa Pi Camera + Phone Camera)
+                        // Metrics overlay (resets to "--" when OFFLINE or paused)
                         LiveMetricsOverlay(
                             detectionViewModel = detectionViewModel,
                             isDrivingActive = isDrivingActive,
+                            isEsp32Online = isEsp32Online,
+                            isPaused = isSessionPausedByHardware,
                             isPiCameraMode = pi.enabled.value,
                             isExternalDrowsyActive = isExternalDrowsyActive,
                             modifier = Modifier
@@ -386,8 +419,36 @@ fun LiveFeedScreen(
                         )
                     }
 
+                    // Hardware Offline Mid-Session Warning Banner
+                    if (isDrivingActive && !isEsp32Online) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF5C1A1A))
+                                .border(1.dp, Color(0xFFFF6B6B), RoundedCornerShape(10.dp))
+                                .padding(vertical = 7.dp, horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFFF6B6B),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "ESP32 Offline — Session paused. Reconnect hardware to resume.",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
                     // Fatigue Warning Banner (kapag 2 or 3+ yawns na ang na-detect)
-                    if (isDrivingActive && showFatigueWarning) {
+                    if (isDrivingActive && isEsp32Online && showFatigueWarning) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -419,6 +480,8 @@ fun LiveFeedScreen(
                         detectionViewModel = detectionViewModel,
                         sessionState = sessionState,
                         isDrivingActive = isDrivingActive,
+                        isEsp32Online = isEsp32Online,
+                        isPaused = isSessionPausedByHardware,
                         isExternalDrowsyActive = isExternalDrowsyActive,
                         permissionDenied = permissionDenied,
                         logStatus = logStatus,
@@ -428,23 +491,21 @@ fun LiveFeedScreen(
                     val hardwareNote = when {
                         isExternalDrowsyActive ->
                             "Drowsy alert active (buzzer + vibration + SMS)"
-                        !hardwareStatus.esp32Connected &&
-                                !hardwareStatus.message.isNullOrBlank() &&
-                                !hardwareStatus.message.equals("timeout", ignoreCase = true) ->
-                            hardwareStatus.message
+                        !isEsp32Online ->
+                            "Connect ESP32 to hotspot/Wi-Fi to enable monitoring"
                         else -> null
                     }
                     if (hardwareNote != null) {
                         Text(
                             text = hardwareNote,
-                            color = if (isExternalDrowsyActive || hardwareStatus.esp32Connected) Color(0xFFFF6B6B)
+                            color = if (isExternalDrowsyActive) Color(0xFFFF6B6B)
                             else Color.White.copy(alpha = 0.6f),
                             fontSize = 10.sp,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         )
                     }
 
-                    if (isDrivingActive && detectionCount > 0) {
+                    if (isDrivingActive && isEsp32Online && detectionCount > 0) {
                         Text(
                             text = buildString {
                                 append(detectionCount)
@@ -463,17 +524,26 @@ fun LiveFeedScreen(
                         )
                     }
 
-                    // Start / Stop Session Button
+                    // Start / Stop Session Button (disabled when ESP32 is OFFLINE)
                     Button(
                         onClick = {
                             if (isDrivingActive) {
                                 showAlert = false
                                 showFatigueWarning = false
                                 cloudflareDrowsyActive = false
+                                isSessionPausedByHardware = false
                                 detectionViewModel.finishSession { message ->
                                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                 }
                             } else {
+                                if (!isEsp32Online) {
+                                    Toast.makeText(
+                                        context,
+                                        "ESP32 is OFFLINE. Connect device first.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    return@Button
+                                }
                                 hasCameraPermission = ContextCompat.checkSelfPermission(
                                     context, Manifest.permission.CAMERA
                                 ) == PackageManager.PERMISSION_GRANTED
@@ -486,19 +556,21 @@ fun LiveFeedScreen(
                                 }
                             }
                         },
-                        enabled = !isSessionBusy && !permissionRequestInFlight,
+                        enabled = !isSessionBusy && !permissionRequestInFlight && (isDrivingActive || isEsp32Online),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(44.dp),
                         shape = RoundedCornerShape(22.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isDrivingActive) Color(0xFFD32F2F) else Color(0xFF0F0B94)
+                            containerColor = if (isDrivingActive) Color(0xFFD32F2F) else Color(0xFF0F0B94),
+                            disabledContainerColor = Color(0xFF2C2C2E),
+                            disabledContentColor = Color.Gray
                         )
                     ) {
                         Icon(
                             imageVector = if (isDrivingActive) Icons.Filled.Stop else Icons.Filled.PlayArrow,
                             contentDescription = null,
-                            tint = Color.White,
+                            tint = if (!isDrivingActive && !isEsp32Online) Color.Gray else Color.White,
                             modifier = Modifier.size(18.dp)
                         )
 
@@ -510,9 +582,10 @@ fun LiveFeedScreen(
                                 sessionState == DrivingSessionState.Starting -> "Starting Driving Session…"
                                 sessionState == DrivingSessionState.Stopping -> "Saving Trip…"
                                 isDrivingActive -> "Stop Driving Session"
+                                !isEsp32Online -> "Start Driving Session (ESP32 Offline)"
                                 else -> "Start Driving Session"
                             },
-                            color = Color.White,
+                            color = if (!isDrivingActive && !isEsp32Online) Color.Gray else Color.White,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -521,6 +594,7 @@ fun LiveFeedScreen(
                     // Trip Duration Footer
                     LiveTripDurationFooter(
                         isDrivingActive = isDrivingActive,
+                        isPaused = isSessionPausedByHardware,
                         sessionStartedAt = sessionStartedAt,
                         modifier = Modifier.align(Alignment.CenterHorizontally)
                     )
@@ -537,7 +611,7 @@ fun LiveFeedScreen(
         }
 
         AnimatedVisibility(
-            visible = showAlert,
+            visible = showAlert && isEsp32Online && !isSessionPausedByHardware,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -560,26 +634,29 @@ fun LiveFeedScreen(
 private fun LiveMetricsOverlay(
     detectionViewModel: DetectionViewModel,
     isDrivingActive: Boolean,
+    isEsp32Online: Boolean,
+    isPaused: Boolean,
     isPiCameraMode: Boolean,
     isExternalDrowsyActive: Boolean,
     modifier: Modifier = Modifier
 ) {
     val metrics by detectionViewModel.monitorFrame.collectAsState()
 
-    val isDrowsyNow = isExternalDrowsyActive || (metrics?.drowsy == true)
+    val canShowReadings = isDrivingActive && isEsp32Online && !isPaused
+    val isDrowsyNow = canShowReadings && (isExternalDrowsyActive || (metrics?.drowsy == true))
 
-    val blinkText = remember(metrics?.blinkRatePerMinute, isDrivingActive, isPiCameraMode) {
+    val blinkText = remember(metrics?.blinkRatePerMinute, canShowReadings, isPiCameraMode) {
         when {
-            !isDrivingActive -> "--"
+            !canShowReadings -> "--"
             isPiCameraMode -> "YOLO AI"
             metrics?.blinkRatePerMinute != null -> "${metrics?.blinkRatePerMinute} bpm"
             else -> "Calibrating…"
         }
     }
 
-    val eyesText = remember(metrics, isDrivingActive, isPiCameraMode, isDrowsyNow) {
+    val eyesText = remember(metrics, canShowReadings, isPiCameraMode, isDrowsyNow) {
         when {
-            !isDrivingActive -> "--"
+            !canShowReadings -> "--"
             isDrowsyNow -> "Drowsy"
             isPiCameraMode -> "Alert"
             metrics == null -> "Calibrating…"
@@ -587,19 +664,19 @@ private fun LiveMetricsOverlay(
         }
     }
 
-    val eyesColor = remember(metrics, isDrivingActive, isPiCameraMode, isDrowsyNow) {
+    val eyesColor = remember(metrics, canShowReadings, isPiCameraMode, isDrowsyNow) {
         when {
-            !isDrivingActive -> Color.White
+            !canShowReadings -> Color.White
             isDrowsyNow -> Color(0xFFFF6B6B)
             isPiCameraMode || metrics != null -> Color(0xFF4CD964)
             else -> Color.White
         }
     }
 
-    val headText = remember(metrics, isDrivingActive, isPiCameraMode, isExternalDrowsyActive) {
+    val headText = remember(metrics, canShowReadings, isPiCameraMode, isDrowsyNow) {
         when {
-            !isDrivingActive -> "--"
-            isPiCameraMode -> if (isExternalDrowsyActive) "Fatigue" else "Forward"
+            !canShowReadings -> "--"
+            isPiCameraMode -> if (isDrowsyNow) "Fatigue" else "Forward"
             metrics?.headPoseLabel != null -> metrics!!.headPoseLabel
             else -> "Calibrating…"
         }
@@ -667,13 +744,15 @@ private fun LiveStatusBanner(
     detectionViewModel: DetectionViewModel,
     sessionState: DrivingSessionState,
     isDrivingActive: Boolean,
+    isEsp32Online: Boolean,
+    isPaused: Boolean,
     isExternalDrowsyActive: Boolean,
     permissionDenied: Boolean,
     logStatus: LocalLogStatus,
     statusMessage: String?
 ) {
     val monitorFrame by detectionViewModel.monitorFrame.collectAsState()
-    val isDrowsyNow = isExternalDrowsyActive || (monitorFrame?.drowsy == true)
+    val isDrowsyNow = isEsp32Online && !isPaused && (isExternalDrowsyActive || (monitorFrame?.drowsy == true))
 
     Box(
         modifier = Modifier
@@ -690,13 +769,16 @@ private fun LiveStatusBanner(
                 permissionDenied -> "Camera permission is required to start monitoring."
                 logStatus == LocalLogStatus.Failed ->
                     statusMessage ?: "Couldn't start the session."
+                isDrivingActive && (!isEsp32Online || isPaused) ->
+                    "Session Paused - Readings Unavailable (ESP32 Offline)"
+                !isEsp32Online -> "Readings Unavailable"
                 isDrivingActive && isDrowsyNow -> "Session Active - Drowsiness Detected"
-                isDrivingActive && monitorFrame == null && !isExternalDrowsyActive -> "Session Active - Monitoring…"
                 isDrivingActive -> "Session Active - Monitoring…"
                 else -> "Readings Unavailable"
             },
             color = when {
                 logStatus == LocalLogStatus.Failed || permissionDenied -> Color(0xFFFF6B6B)
+                isDrivingActive && (!isEsp32Online || isPaused) -> Color(0xFFFF6B6B)
                 isDrivingActive && isDrowsyNow -> Color(0xFFFF6B6B)
                 isDrivingActive -> Color(0xFF4CD964)
                 else -> Color.White.copy(alpha = 0.7f)
@@ -710,15 +792,18 @@ private fun LiveStatusBanner(
 @Composable
 private fun LiveTripDurationFooter(
     isDrivingActive: Boolean,
+    isPaused: Boolean,
     sessionStartedAt: Long?,
     modifier: Modifier = Modifier
 ) {
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(isDrivingActive, sessionStartedAt) {
+    LaunchedEffect(isDrivingActive, isPaused, sessionStartedAt) {
         if (isDrivingActive && sessionStartedAt != null) {
             while (true) {
-                elapsedSeconds = ((System.currentTimeMillis() - sessionStartedAt) / 1_000).coerceAtLeast(0L)
+                if (!isPaused) {
+                    elapsedSeconds = ((System.currentTimeMillis() - sessionStartedAt) / 1_000).coerceAtLeast(0L)
+                }
                 delay(1_000)
             }
         } else {
@@ -727,10 +812,10 @@ private fun LiveTripDurationFooter(
     }
 
     Text(
-        text = if (isDrivingActive) {
-            "Trip Duration: ${formatTripDuration(elapsedSeconds)}"
-        } else {
-            "Trip Duration: --:--:--"
+        text = when {
+            isDrivingActive && isPaused -> "Trip Duration: ${formatTripDuration(elapsedSeconds)} (Paused)"
+            isDrivingActive -> "Trip Duration: ${formatTripDuration(elapsedSeconds)}"
+            else -> "Trip Duration: --:--:--"
         },
         color = Color.White.copy(alpha = 0.5f),
         fontSize = 11.sp,

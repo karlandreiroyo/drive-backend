@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +60,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.d_r_i_v_e.backend.PiCameraController
 import com.example.d_r_i_v_e.backend.PiCameraState
+import androidx.compose.foundation.layout.height
 
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class PiCameraHandle(
@@ -119,7 +119,11 @@ private enum class PiTone(val color: Color) {
 }
 
 private fun PiCameraState.isFailure(): Boolean =
-    message.startsWith("Cannot") || message.contains("failed")
+    message.startsWith("Cannot") ||
+            message.contains("failed", ignoreCase = true) ||
+            message.contains("Offline", ignoreCase = true) ||
+            message.contains("Timed out", ignoreCase = true) ||
+            message.contains("No frames", ignoreCase = true)
 
 private fun piSummary(enabled: Boolean, isDrivingActive: Boolean, state: PiCameraState): Pair<String, PiTone> {
     val targetLabel = if (state.piIp.startsWith("ws", ignoreCase = true) || state.piIp.startsWith("http", ignoreCase = true)) {
@@ -128,14 +132,14 @@ private fun piSummary(enabled: Boolean, isDrivingActive: Boolean, state: PiCamer
         state.piIp
     }
     return when {
-        !enabled -> "Off" to PiTone.Off
+        !enabled -> "Pi Camera Offline" to PiTone.Off
         state.ipError -> "Invalid Pi address" to PiTone.Error
         state.isPlaying -> "Live · $targetLabel" to PiTone.Ok
-        state.isFailure() -> state.message to PiTone.Error
+        state.isFailure() -> "Pi Camera Offline" to PiTone.Error
         state.isBusy || state.isRequested -> state.message to PiTone.Pending
         state.message == "Pi connected" -> "Connected · starts with session" to PiTone.Ok
-        !isDrivingActive -> "Starts with your driving session" to PiTone.Off
-        else -> state.message to PiTone.Pending
+        !isDrivingActive -> "Pi Camera Offline · Starts with session" to PiTone.Off
+        else -> "Pi Camera Offline" to PiTone.Error
     }
 }
 
@@ -176,7 +180,7 @@ internal fun PiCameraBar(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = status,
-                    color = Color.LightGray,
+                    color = if (tone == PiTone.Error) Color(0xFFFF6B6B) else Color.LightGray,
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -299,7 +303,7 @@ internal fun PiCameraMainPreview(handle: PiCameraHandle, modifier: Modifier = Mo
             .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
-        if (cloudBitmap != null) {
+        if (state.isPlaying && cloudBitmap != null) {
             Image(
                 bitmap = cloudBitmap.asImageBitmap(),
                 contentDescription = "Pi Cloud Camera Feed",
@@ -328,14 +332,23 @@ internal fun PiCameraMainPreview(handle: PiCameraHandle, modifier: Modifier = Mo
         }
 
         if (!state.isPlaying) {
-            if (state.isRequested && !state.isFailure()) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(36.dp),
-                    color = Color.White,
-                    strokeWidth = 3.dp
-                )
+            if (state.isRequested && !state.isFailure() && !state.message.contains("retry", ignoreCase = true)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(36.dp),
+                        color = Color.White,
+                        strokeWidth = 3.dp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(state.message, color = Color.LightGray, fontSize = 12.sp)
+                }
             } else {
-                Text("Connecting to Pi Camera...", color = Color.Gray, fontSize = 13.sp)
+                Text(
+                    text = "Pi Camera Offline",
+                    color = Color(0xFFFF6B6B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

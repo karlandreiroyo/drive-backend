@@ -13,13 +13,11 @@ import kotlinx.coroutines.isActive
 
 /**
  * Hardware connection states shown to the user.
- * [Disconnected] is now the primary "not reachable" state for the direct-HTTP ESP32 path.
- * The old bridge-based states are kept for any future Pi/PC bridge use.
  */
 enum class HardwareConnection {
     Checking,
     Connected,
-    Disconnected,          // Direct HTTP to ESP32 — host unreachable or non-200 response
+    Disconnected,          // Host unreachable, timeout, or no recent heartbeat
     BridgeOffline,         // Pi/PC bridge not sending heartbeats
     SerialDisconnected,    // Bridge online but ESP32 not responding over serial
     Unavailable,           // Backend returned unexpected response
@@ -33,11 +31,11 @@ data class HardwareStatus(
     val alertActive: Boolean = false,
     val lastDetectionType: String? = null,
     val lastConfidence: Float = 0f,
-    val connection: HardwareConnection = HardwareConnection.Checking,
+    val connection: HardwareConnection = HardwareConnection.Disconnected,
     val message: String? = null
 )
 
-// ── DTOs kept for future Pi/PC bridge compatibility ──────────────────────────
+// ── DTOs kept for Pi/PC bridge compatibility ─────────────────────────────────
 
 data class DeviceStatusDto(
     @SerializedName("esp32Connected") val esp32Connected: Boolean = false,
@@ -60,10 +58,11 @@ data class DeviceStatusResponseDto(
                 message = "The server returned an invalid device status."
             )
         }
-        if (!online) {
+        val isFresh = device != null && (System.currentTimeMillis() - device.lastSeen) < 5_000L
+        if (!online || !isFresh) {
             return HardwareStatus(
                 connection = HardwareConnection.BridgeOffline,
-                message = "No recent bridge heartbeat. Start the PC/Pi bridge for this account."
+                message = "ESP32: OFFLINE"
             )
         }
         val connected = device?.esp32Connected == true
@@ -74,7 +73,7 @@ data class DeviceStatusResponseDto(
             lastDetectionType = device?.lastDetectionType,
             lastConfidence = device?.lastConfidence?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 0f,
             connection = if (connected) HardwareConnection.Connected else HardwareConnection.SerialDisconnected,
-            message = if (connected) null else "Bridge online; no ESP32 PONG. Check USB, firmware, and Serial Monitor."
+            message = if (connected) null else "ESP32: OFFLINE"
         )
     }
 }
@@ -82,20 +81,51 @@ data class DeviceStatusResponseDto(
 // ── ViewModel ────────────────────────────────────────────────────────────────
 
 /**
- * Polls the ESP32 directly over local Wi-Fi every 3 seconds.
- * HTTP 200 → CONNECTED; any error → DISCONNECTED with the real reason.
- * The polling URL is read from [Esp32Service.getBaseUrl] on every tick, so
- * changing the IP in Settings takes effect within 3 seconds without a restart.
+ * Polls the ESP32 every 2 seconds with a 2-check debounce before declaring OFFLINE.
+ * Initial state is always OFFLINE until verified data/heartbeat arrives.
  */
 class HardwareStatusViewModel : ViewModel() {
     val status = flow {
+        var wasConnected = false
+        var consecutiveFailures = 0
+
         while (currentCoroutineContext().isActive) {
-            emit(Esp32Service.checkStatus())
-            delay(3_000)
+            val latest = Esp32Service.checkStatus()
+            if (latest.esp32Connected) {
+                wasConnected = true
+                consecutiveFailures = 0
+                emit(latest)
+            } else {
+                consecutiveFailures += 1
+                // Require 2 consecutive failed checks before switching to OFFLINE to prevent flicker
+                if (!wasConnected || consecutiveFailures >= 2) {
+                    wasConnected = false
+                    emit(
+                        HardwareStatus(
+                            online = false,
+                            esp32Connected = false,
+                            alertActive = false,
+                            lastDetectionType = null,
+                            lastConfidence = 0f,
+                            connection = HardwareConnection.Disconnected,
+                            message = latest.message ?: "ESP32: OFFLINE"
+                        )
+                    )
+                }
+            }
+            delay(2_000)
         }
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(stopTimeoutMillis = 0, replayExpirationMillis = 0),
-        HardwareStatus(connection = HardwareConnection.Checking, message = "Connecting to ESP32…")
+        HardwareStatus(
+            online = false,
+            esp32Connected = false,
+            alertActive = false,
+            lastDetectionType = null,
+            lastConfidence = 0f,
+            connection = HardwareConnection.Disconnected,
+            message = "ESP32: OFFLINE"
+        )
     )
 }

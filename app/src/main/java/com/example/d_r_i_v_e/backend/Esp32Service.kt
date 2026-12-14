@@ -8,10 +8,12 @@ import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -25,10 +27,11 @@ object Esp32Service {
     private const val KEY_BASE_URL = "esp32_base_url"
     const val CLOUD_RELAY_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev"
     const val DEFAULT_BASE_URL = CLOUD_RELAY_URL
+    private const val HEARTBEAT_TIMEOUT_MS = 5_000L
 
     val isAlertActive = AtomicBoolean(false)
 
-    // Local Wi-Fi bound client (used only when URL is http:// local IP)
+    // Strict 2-second timeout client for local Wi-Fi ESP32
     private val localClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .socketFactory(WifiSocketFactory(DriveApplication.instance))
@@ -40,13 +43,13 @@ object Esp32Service {
             .build()
     }
 
-    // Standard Internet client (used for https:// Cloudflare relay over mobile data or Wi-Fi)
+    // Strict 2-second timeout client for Cloud relay
     private val cloudClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
-            .writeTimeout(3, TimeUnit.SECONDS)
-            .callTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .writeTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(2, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -105,27 +108,64 @@ object Esp32Service {
         val activeClient = if (isCloud) cloudClient else localClient
 
         val request = try {
-            Request.Builder().url(targetUrl).get().build()
+            Request.Builder()
+                .url(targetUrl)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cache-Control", "no-store, no-cache, must-revalidate")
+                .header("Pragma", "no-cache")
+                .get()
+                .build()
         } catch (e: Exception) {
             return@withContext disconnected("Invalid URL: ${e.message}")
         }
 
         try {
             activeClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string().orEmpty()
-                    Log.d(TAG, "ESP32 health check OK ($targetUrl): $body")
-                    HardwareStatus(
+                if (!response.isSuccessful) {
+                    val reason = "HTTP ${response.code}: ${response.message.ifBlank { "Error" }}"
+                    Log.w(TAG, "ESP32 health check HTTP error: $reason")
+                    return@withContext disconnected(reason)
+                }
+
+                val body = response.body?.string().orEmpty().trim()
+                if (!isCloud) {
+                    // Direct HTTP to ESP32 IP: reachable and responding directly
+                    return@withContext HardwareStatus(
                         online = true,
                         esp32Connected = true,
                         alertActive = isAlertActive.get(),
                         connection = HardwareConnection.Connected,
                         message = null
                     )
+                }
+
+                // Cloud relay mode: verify actual ESP32 heartbeat payload & 5s freshness
+                if (!body.startsWith("{")) {
+                    return@withContext disconnected("ESP32: OFFLINE (No heartbeat data)")
+                }
+
+                val json = JSONObject(body)
+                val deviceObj = json.optJSONObject("device")
+                val reportedConnected = json.optBoolean("esp32Connected", false) ||
+                        (deviceObj?.optBoolean("esp32Connected", false) == true)
+                val lastSeen = maxOf(
+                    json.optLong("esp32LastSeen", 0L),
+                    json.optLong("lastSeen", 0L),
+                    deviceObj?.optLong("lastSeen", 0L) ?: 0L
+                )
+                val ageMs = if (lastSeen > 0L) System.currentTimeMillis() - lastSeen else Long.MAX_VALUE
+                val isFresh = lastSeen > 0L && ageMs in 0..HEARTBEAT_TIMEOUT_MS
+
+                if (reportedConnected && isFresh) {
+                    HardwareStatus(
+                        online = true,
+                        esp32Connected = true,
+                        alertActive = isAlertActive.get() || json.optBoolean("alertActive", false),
+                        connection = HardwareConnection.Connected,
+                        message = null
+                    )
                 } else {
-                    val reason = "HTTP ${response.code}: ${response.message.ifBlank { "Error" }}"
-                    Log.w(TAG, "ESP32 health check HTTP error: $reason")
-                    disconnected(reason)
+                    disconnected("ESP32 heartbeat timeout (>5s)")
                 }
             }
         } catch (e: CancellationException) {
@@ -181,13 +221,18 @@ object Esp32Service {
             }
         }
 
-    private fun disconnected(reason: String) = HardwareStatus(
-        online = false,
-        esp32Connected = false,
-        alertActive = false,
-        connection = HardwareConnection.Disconnected,
-        message = reason
-    )
+    private fun disconnected(reason: String): HardwareStatus {
+        isAlertActive.set(false)
+        return HardwareStatus(
+            online = false,
+            esp32Connected = false,
+            alertActive = false,
+            lastDetectionType = null,
+            lastConfidence = 0f,
+            connection = HardwareConnection.Disconnected,
+            message = reason
+        )
+    }
 
     private fun formatError(e: Throwable, baseUrl: String): String = when (e) {
         is SocketTimeoutException -> "Connection timed out. Check ESP32 Wi-Fi & URL."
