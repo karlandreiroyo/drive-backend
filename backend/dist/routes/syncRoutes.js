@@ -1,0 +1,310 @@
+import { Router } from 'express';
+import { supabase } from '../lib/supabase.js';
+import { requireAuth } from '../middleware/requireAuth.js';
+import { isEmergencyEmailConfigured, sendEmergencyIncidentEmail, } from '../lib/emailService.js';
+import { isEmergencySmsConfigured, sendEmergencyIncidentSms, } from '../lib/smsService.js';
+const router = Router();
+const MAX_TRIPS = 100;
+const MAX_INCIDENTS = 300;
+const MAX_DELETES = 100;
+const MAX_DESCRIPTION = 160;
+const MAX_SHORT_TEXT = 64;
+const MAX_LABEL = 120;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DROWSINESS_TYPES = ['microsleep', 'drowsiness', 'sleep', 'fatigue', 'drowsy', 'eye', 'yawn'];
+function clampText(value, max) {
+    return String(value ?? '').trim().slice(0, max);
+}
+function readTimestamp(value) {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw)
+        return null;
+    const parsed = new Date(raw);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+function readTrip(raw) {
+    const row = (raw ?? {});
+    const id = String(row.id ?? '');
+    if (!UUID_PATTERN.test(id))
+        return null;
+    const startTime = readTimestamp(row.start_time);
+    if (!startTime)
+        return null;
+    return {
+        id,
+        start_time: startTime,
+        end_time: readTimestamp(row.end_time),
+        status: clampText(row.status, 32) || 'COMPLETED',
+        origin: clampText(row.origin, MAX_LABEL) || 'Current location',
+        destination: clampText(row.destination, MAX_LABEL) || 'Destination',
+        created_at: readTimestamp(row.created_at) ?? startTime,
+    };
+}
+function readIncident(raw) {
+    const row = (raw ?? {});
+    const id = String(row.id ?? '');
+    const tripId = String(row.trip_id ?? '');
+    if (!UUID_PATTERN.test(id) || !UUID_PATTERN.test(tripId))
+        return null;
+    const confidenceRaw = Number(row.confidence);
+    const confidence = Number.isFinite(confidenceRaw)
+        ? Math.min(Math.max(confidenceRaw, 0), 1)
+        : 0;
+    const timestampRaw = Number(row.device_timestamp);
+    const deviceTimestamp = Number.isSafeInteger(timestampRaw) && timestampRaw > 0
+        ? timestampRaw
+        : Date.now();
+    return {
+        id,
+        trip_id: tripId,
+        description: clampText(row.description, MAX_DESCRIPTION) || 'Detection',
+        time: clampText(row.time, 40),
+        incident_type: clampText(row.incident_type, MAX_SHORT_TEXT) || 'Detection',
+        confidence,
+        device_timestamp: deviceTimestamp,
+        is_synced: true,
+        created_at: readTimestamp(row.created_at) ?? new Date(deviceTimestamp).toISOString(),
+    };
+}
+function classifyIncident(incidentType) {
+    const normalized = incidentType.toLowerCase();
+    return DROWSINESS_TYPES.some((type) => normalized.includes(type)) ? 'drowsiness' : 'alert';
+}
+router.post('/sync', requireAuth, async (req, res) => {
+    try {
+        const userId = String(req.auth?.userId ?? '').trim();
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Authentication required.' });
+        }
+        const body = (req.body ?? {});
+        const rawTrips = Array.isArray(body.trips) ? body.trips.slice(0, MAX_TRIPS) : [];
+        const rawIncidents = Array.isArray(body.incidents) ? body.incidents.slice(0, MAX_INCIDENTS) : [];
+        const rawDeletes = Array.isArray(body.deleteTripIds) ? body.deleteTripIds.slice(0, MAX_DELETES) : [];
+        const deleteIds = rawDeletes
+            .map((value) => String(value))
+            .filter((id) => UUID_PATTERN.test(id));
+        const deleteSet = new Set(deleteIds);
+        if (deleteIds.length > 0) {
+            const { error: incidentDeleteError } = await supabase
+                .from('trip_incidents')
+                .delete()
+                .in('trip_id', deleteIds)
+                .eq('user_id', userId);
+            if (incidentDeleteError) {
+                console.error('[sync] Incident delete error:', incidentDeleteError);
+                return res.status(500).json({ success: false, message: 'Failed to delete the requested trips.' });
+            }
+            const { error: tripDeleteError } = await supabase
+                .from('trips')
+                .delete()
+                .in('id', deleteIds)
+                .eq('user_id', userId);
+            if (tripDeleteError) {
+                console.error('[sync] Trip delete error:', tripDeleteError);
+                return res.status(500).json({ success: false, message: 'Failed to delete the requested trips.' });
+            }
+        }
+        const tripRows = rawTrips
+            .map(readTrip)
+            .filter((row) => row !== null && !deleteSet.has(row.id))
+            .map((row) => ({ ...row, user_id: userId }));
+        if (tripRows.length > 0) {
+            const { error: tripError } = await supabase
+                .from('trips')
+                .upsert(tripRows, { onConflict: 'id' });
+            if (tripError) {
+                console.error('[sync] Trip upsert error:', tripError);
+                return res.status(500).json({ success: false, message: 'Failed to sync offline trips.' });
+            }
+        }
+        const candidateIncidents = rawIncidents
+            .map(readIncident)
+            .filter((row) => row !== null);
+        const lookupTripIds = [...new Set([
+                ...tripRows.map((row) => row.id),
+                ...candidateIncidents.map((row) => row.trip_id),
+            ])];
+        const allowedTripIds = new Set();
+        if (lookupTripIds.length > 0) {
+            const { data: ownedTrips, error: ownedError } = await supabase
+                .from('trips')
+                .select('id')
+                .eq('user_id', userId)
+                .in('id', lookupTripIds);
+            if (ownedError) {
+                console.error('[sync] Trip ownership lookup error:', ownedError);
+                return res.status(500).json({ success: false, message: 'Failed to verify the offline trips.' });
+            }
+            (ownedTrips ?? []).forEach((row) => allowedTripIds.add(String(row.id)));
+        }
+        const incidentRows = candidateIncidents
+            .filter((row) => allowedTripIds.has(row.trip_id))
+            .map((row) => ({ ...row, user_id: userId }));
+        if (incidentRows.length > 0) {
+            const { error: incidentError } = await supabase
+                .from('trip_incidents')
+                .upsert(incidentRows, { onConflict: 'id' });
+            if (incidentError) {
+                console.error('[sync] Incident upsert error:', incidentError);
+                return res.status(500).json({ success: false, message: 'Failed to sync the offline incidents.' });
+            }
+        }
+        let emailSentIds = [];
+        try {
+            emailSentIds = await dispatchEmergencyNotifications(userId);
+        }
+        catch (notifyErr) {
+            console.error('[sync] Alert notification dispatch failed:', notifyErr);
+        }
+        return res.json({
+            success: true,
+            message: 'Offline data synced.',
+            tripsSynced: tripRows.map((row) => row.id),
+            incidentsSynced: incidentRows.map((row) => row.id),
+            emailSentIds,
+            deletedTripIds: deleteIds,
+        });
+    }
+    catch (err) {
+        console.error('[sync] Unexpected error:', err);
+        return res.status(500).json({ success: false, message: 'Server error while syncing offline data.' });
+    }
+});
+async function dispatchEmergencyNotifications(userId) {
+    const emailConfigured = isEmergencyEmailConfigured();
+    const smsConfigured = isEmergencySmsConfigured();
+    if (!emailConfigured && !smsConfigured) {
+        console.warn('[sync] Neither Brevo nor Semaphore is configured; alert notifications skipped.');
+        return [];
+    }
+    const { data: pending, error } = await supabase
+        .from('trip_incidents')
+        .select('id,incident_type,confidence,description,time,trip_id,created_at')
+        .eq('user_id', userId)
+        .eq('email_sent', false)
+        .order('device_timestamp', { ascending: true })
+        .limit(100);
+    if (error) {
+        console.error('[sync] Pending notification lookup error:', error);
+        return [];
+    }
+    const pendingIncidents = pending ?? [];
+    if (pendingIncidents.length === 0)
+        return [];
+    const { data: userRow, error: userError } = await supabase
+        .from('users')
+        .select('email,full_name,phone_number,emergency_phone')
+        .eq('id', userId)
+        .maybeSingle();
+    if (userError) {
+        console.error('[sync] Emergency recipient lookup error:', userError);
+        return [];
+    }
+    const tripLabels = await loadTripLabels(pendingIncidents);
+    const incidents = pendingIncidents.map((row) => ({
+        incidentType: String(row.incident_type ?? 'Detection'),
+        confidence: Number(row.confidence ?? 0),
+        description: String(row.description ?? ''),
+        time: String(row.time ?? ''),
+        date: formatDate(row.created_at),
+        tripLabel: tripLabels.get(String(row.trip_id ?? '')),
+        category: classifyIncident(String(row.incident_type ?? '')),
+    }));
+    const driverName = userRow?.full_name ?? null;
+    let emailSent = false;
+    const recipientEmail = String(userRow?.email ?? '').trim();
+    if (emailConfigured && recipientEmail) {
+        emailSent = await sendEmergencyIncidentEmail(recipientEmail, driverName, incidents);
+    }
+    let smsSent = false;
+    const emergencyPhone = String(userRow?.emergency_phone ?? '').trim();
+    const smsRecipients = [
+        String(userRow?.phone_number ?? '').trim(),
+        emergencyPhone && emergencyPhone !== 'N/A' ? emergencyPhone : '',
+    ].filter(Boolean);
+    if (smsConfigured && smsRecipients.length > 0) {
+        smsSent = await sendEmergencyIncidentSms(smsRecipients, driverName, incidents);
+    }
+    if (!emailSent && !smsSent)
+        return [];
+    const notifiedIds = pendingIncidents.map((row) => String(row.id));
+    const { error: markError } = await supabase
+        .from('trip_incidents')
+        .update({ email_sent: true })
+        .in('id', notifiedIds);
+    if (markError) {
+        console.error('[sync] Failed to mark incidents as notified:', markError);
+        return [];
+    }
+    return notifiedIds;
+}
+// Walang explicit return type: inferred ng TypeScript bilang Promise ng Map<string, string>.
+async function loadTripLabels(incidents) {
+    const labels = new Map();
+    const tripIds = [...new Set(incidents.map((row) => String(row.trip_id ?? '')).filter((id) => id.length > 0))];
+    if (tripIds.length === 0)
+        return labels;
+    const { data, error } = await supabase
+        .from('trips')
+        .select('id,origin,destination,start_time')
+        .in('id', tripIds);
+    if (error) {
+        console.error('[sync] Trip lookup for alert notification failed:', error);
+        return labels;
+    }
+    const isPlaceholder = (value) => value === 'Current location' || value === 'Destination';
+    (data ?? []).forEach((trip) => {
+        const origin = String(trip.origin ?? '').trim();
+        const destination = String(trip.destination ?? '').trim();
+        const route = origin && destination && !(isPlaceholder(origin) && isPlaceholder(destination))
+            ? `${origin} → ${destination}`
+            : '';
+        const started = formatDate(trip.start_time);
+        const parts = [route, started ? `started ${started}` : ''].filter((part) => part.length > 0);
+        if (parts.length > 0)
+            labels.set(String(trip.id), parts.join(' · '));
+    });
+    return labels;
+}
+function formatDate(value) {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw)
+        return '';
+    const parsed = new Date(raw);
+    if (Number.isNaN(parsed.getTime()))
+        return '';
+    return parsed.toLocaleDateString('en-US', {
+        timeZone: 'Asia/Manila',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+    });
+}
+router.get('/sync/history', requireAuth, async (req, res) => {
+    try {
+        const userId = String(req.auth?.userId ?? '').trim();
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Authentication required.' });
+        }
+        const { data: trips, error } = await supabase
+            .from('trips')
+            .select('id,user_id,start_time,end_time,status,origin,destination,created_at,trip_incidents(id,trip_id,user_id,description,time,incident_type,confidence,device_timestamp,is_synced,email_sent,created_at)')
+            .eq('user_id', userId)
+            .order('start_time', { ascending: false })
+            .limit(200);
+        if (error) {
+            console.error('[sync] History fetch error:', error);
+            return res.status(500).json({ success: false, message: 'Failed to load trip history.' });
+        }
+        const rows = (trips ?? []).map((trip) => {
+            const { trip_incidents, ...rest } = trip;
+            return { ...rest, incidents: Array.isArray(trip_incidents) ? trip_incidents : [] };
+        });
+        return res.json({ success: true, trips: rows });
+    }
+    catch (err) {
+        console.error('[sync] Unexpected history error:', err);
+        return res.status(500).json({ success: false, message: 'Server error while loading history.' });
+    }
+});
+export default router;

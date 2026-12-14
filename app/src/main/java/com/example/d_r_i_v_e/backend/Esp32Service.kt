@@ -31,6 +31,12 @@ object Esp32Service {
 
     val isAlertActive = AtomicBoolean(false)
 
+    data class AlertStrengthConfig(
+        val motorIntensity: Int = 200,
+        val buzzerVolume: Int = 128,
+        val buzzerTone: Int = 2500
+    )
+
     // Strict 2-second timeout client for local Wi-Fi ESP32
     private val localClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -129,7 +135,6 @@ object Esp32Service {
 
                 val body = response.body?.string().orEmpty().trim()
                 if (!isCloud) {
-                    // Direct HTTP to ESP32 IP: reachable and responding directly
                     return@withContext HardwareStatus(
                         online = true,
                         esp32Connected = true,
@@ -139,7 +144,6 @@ object Esp32Service {
                     )
                 }
 
-                // Cloud relay mode: verify actual ESP32 heartbeat payload & 5s freshness
                 if (!body.startsWith("{")) {
                     return@withContext disconnected("ESP32: OFFLINE (No heartbeat data)")
                 }
@@ -180,6 +184,104 @@ object Esp32Service {
     suspend fun sendAlert(): Result<String> = sendCommand("alert", turnOn = true)
 
     suspend fun sendClear(): Result<String> = sendCommand("clear", turnOn = false)
+
+    suspend fun getAlertStrength(): Result<AlertStrengthConfig> = withContext(Dispatchers.IO) {
+        val baseUrl = getBaseUrl()
+        val isCloud = isCloudRelay(baseUrl)
+        val activeClient = if (isCloud) cloudClient else localClient
+
+        try {
+            val request = Request.Builder()
+                .url("$baseUrl/status")
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cache-Control", "no-store")
+                .get()
+                .build()
+
+            activeClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (response.isSuccessful && body.trim().startsWith("{")) {
+                    val json = JSONObject(body)
+                    Result.success(
+                        AlertStrengthConfig(
+                            motorIntensity = json.optInt("motorIntensity", 200).coerceIn(0, 255),
+                            buzzerVolume = json.optInt("buzzerVolume", 128).coerceIn(0, 255),
+                            buzzerTone = json.optInt("buzzerTone", 2500).coerceIn(500, 5000)
+                        )
+                    )
+                } else {
+                    Result.failure(IOException("HTTP ${response.code}"))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveAlertStrength(
+        motorIntensity: Int,
+        buzzerVolume: Int,
+        buzzerTone: Int
+    ): Result<AlertStrengthConfig> = withContext(Dispatchers.IO) {
+        val safeMotor = motorIntensity.coerceIn(0, 255)
+        val safeVol = buzzerVolume.coerceIn(0, 255)
+        val safeTone = buzzerTone.coerceIn(500, 5000)
+
+        val baseUrl = getBaseUrl()
+        val isCloud = isCloudRelay(baseUrl)
+        val activeClient = if (isCloud) cloudClient else localClient
+
+        try {
+            val json = """{"motorIntensity":$safeMotor,"buzzerVolume":$safeVol,"buzzerTone":$safeTone}"""
+            val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val request = Request.Builder()
+                .url("$baseUrl/config")
+                .post(body)
+                .build()
+
+            activeClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    Result.success(AlertStrengthConfig(safeMotor, safeVol, safeTone))
+                } else {
+                    Result.failure(IOException("HTTP ${response.code}: ${response.message}"))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun triggerTestAlert(): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = getBaseUrl()
+        val isCloud = isCloudRelay(baseUrl)
+        val activeClient = if (isCloud) cloudClient else localClient
+
+        try {
+            val request = if (isCloud) {
+                val emptyBody = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
+                Request.Builder().url("$baseUrl/test-alert").post(emptyBody).build()
+            } else {
+                Request.Builder().url("$baseUrl/test").get().build()
+            }
+
+            activeClient.newCall(request).execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    Result.success(respBody)
+                } else {
+                    Result.failure(IOException("HTTP ${response.code}: ${response.message}"))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     private suspend fun sendCommand(path: String, turnOn: Boolean): Result<String> =
         withContext(Dispatchers.IO) {

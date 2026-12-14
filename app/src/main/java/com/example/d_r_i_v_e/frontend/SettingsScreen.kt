@@ -1,16 +1,22 @@
 package com.example.d_r_i_v_e.frontend
 
+import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Wifi
@@ -18,14 +24,20 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +49,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.d_r_i_v_e.backend.Esp32Service
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
@@ -53,9 +68,29 @@ fun SettingsScreen(
     onTabSettingsClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showEsp32Dialog by remember { mutableStateOf(false) }
     var esp32UrlInput by remember { mutableStateOf(Esp32Service.getBaseUrl(context)) }
+
+    // Adjustable Buzzer & Vibration Strength states
+    var showStrengthPanel by remember { mutableStateOf(true) }
+    var motorIntensity by remember { mutableFloatStateOf(200f) }   // 0..255
+    var buzzerVolume by remember { mutableFloatStateOf(128f) }     // 0..255
+    var buzzerTone by remember { mutableFloatStateOf(2500f) }      // 500..5000 Hz
+    var isSavingConfig by remember { mutableStateOf(false) }
+    var isTestingAlert by remember { mutableStateOf(false) }
+    var statusNote by remember { mutableStateOf<String?>(null) }
+
+    // Load current saved settings from Cloudflare / ESP32 on screen open
+    LaunchedEffect(isHardwareConnected) {
+        Esp32Service.getAlertStrength().onSuccess { cfg ->
+            motorIntensity = cfg.motorIntensity.toFloat()
+            buzzerVolume = cfg.buzzerVolume.toFloat()
+            buzzerTone = cfg.buzzerTone.toFloat()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -84,11 +119,12 @@ fun SettingsScreen(
                 )
             }
 
-            // Content fills the space above the anchored bottom navigation
+            // Scrollable content above anchored bottom navigation
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
             ) {
 
@@ -120,8 +156,8 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(16.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isHardwareConnected) "ESP32 Connected" else "ESP32 Not Connected",
-                            color = if (isHardwareConnected) Color(0xFF4CD964) else Color.White,
+                            text = if (isHardwareConnected) "ESP32 Connected" else "ESP32 Offline",
+                            color = if (isHardwareConnected) Color(0xFF4CD964) else Color(0xFFFF6B6B),
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -133,14 +169,14 @@ fun SettingsScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
-                // Menu items list
+                // Menu items list + inline Buzzer & Vibration Strength + Test Panel
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF4A4A4C))
+                        .background(Color(0xFF2C2C2E))
                 ) {
                     SettingsMenuItem(
                         icon = Icons.Filled.Person,
@@ -152,11 +188,217 @@ fun SettingsScreen(
                         label = "Calibrate Device",
                         onClick = onCalibrateDeviceClick
                     )
-                    SettingsMenuItem(
-                        icon = Icons.Filled.Tune,
-                        label = "Configure Buzzer & Vibration",
-                        onClick = onConfigureBuzzerClick
-                    )
+
+                    // Expandable Configure Buzzer & Vibration header
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showStrengthPanel = !showStrengthPanel
+                                    onConfigureBuzzerClick()
+                                }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = "Configure Buzzer & Vibration",
+                                tint = Color(0xFF4CD964),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Configure Buzzer & Vibration",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Adjust alert strength & test response",
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showStrengthPanel) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.6f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showStrengthPanel) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF1C1C1E))
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                if (!isHardwareConnected) {
+                                    Text(
+                                        text = "ESP32 is OFFLINE. Connect device to apply and test settings live.",
+                                        color = Color(0xFFFF6B6B),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+
+                                // 1. Vibration Motor Strength (0 - 255)
+                                StrengthSliderItem(
+                                    label = "Vibration Motor Strength",
+                                    valueText = "${((motorIntensity / 255f) * 100).roundToInt()}% (${motorIntensity.roundToInt()}/255)",
+                                    value = motorIntensity,
+                                    valueRange = 0f..255f,
+                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    onValueChange = { motorIntensity = it }
+                                )
+
+                                // 2. Buzzer Volume (0 - 255)
+                                StrengthSliderItem(
+                                    label = "Buzzer Volume",
+                                    valueText = "${((buzzerVolume / 255f) * 100).roundToInt()}% (${buzzerVolume.roundToInt()}/255)",
+                                    value = buzzerVolume,
+                                    valueRange = 0f..255f,
+                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    onValueChange = { buzzerVolume = it }
+                                )
+
+                                // 3. Buzzer Tone / Pitch (500 - 5000 Hz)
+                                StrengthSliderItem(
+                                    label = "Buzzer Tone",
+                                    valueText = "${buzzerTone.roundToInt()} Hz",
+                                    value = buzzerTone,
+                                    valueRange = 500f..5000f,
+                                    enabled = isHardwareConnected && !isSavingConfig,
+                                    onValueChange = { buzzerTone = it }
+                                )
+
+                                if (statusNote != null) {
+                                    Text(
+                                        text = statusNote!!,
+                                        color = Color(0xFF4CD964),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+
+                                // Action Buttons: Apply / Save + Test Sound & Vibration
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                isSavingConfig = true
+                                                statusNote = null
+                                                val res = Esp32Service.saveAlertStrength(
+                                                    motorIntensity = motorIntensity.roundToInt(),
+                                                    buzzerVolume = buzzerVolume.roundToInt(),
+                                                    buzzerTone = buzzerTone.roundToInt()
+                                                )
+                                                isSavingConfig = false
+                                                res.onSuccess {
+                                                    statusNote = "Applied to ESP32 (saved in flash)"
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Alert strength updated!",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Failed to save: ${err.message}",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        },
+                                        enabled = isHardwareConnected && !isSavingConfig,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF0F0B94),
+                                            disabledContainerColor = Color(0xFF3A3A3C)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = if (isSavingConfig) "Saving…" else "Save Strength",
+                                            color = Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                isTestingAlert = true
+                                                // Save latest slider values first so the test uses current sliders
+                                                Esp32Service.saveAlertStrength(
+                                                    motorIntensity = motorIntensity.roundToInt(),
+                                                    buzzerVolume = buzzerVolume.roundToInt(),
+                                                    buzzerTone = buzzerTone.roundToInt()
+                                                )
+                                                val testRes = Esp32Service.triggerTestAlert()
+                                                testRes.onSuccess {
+                                                    statusNote = "Testing vibration & buzzer for 2.5s…"
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Testing vibration & sound (2.5s)…",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Test failed: ${err.message}",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                                delay(2_600L)
+                                                isTestingAlert = false
+                                            }
+                                        },
+                                        enabled = isHardwareConnected && !isTestingAlert && !isSavingConfig,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = Color(0xFF4CD964),
+                                            disabledContentColor = Color.Gray
+                                        )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.NotificationsActive,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isTestingAlert) "Testing…" else "Test Alert",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 52.dp)
+                                .height(1.dp)
+                                .background(Color.White.copy(alpha = 0.08f))
+                        )
+                    }
+
                     SettingsMenuItem(
                         icon = Icons.Filled.Archive,
                         label = "Archive",
@@ -256,6 +498,50 @@ fun SettingsScreen(
                 containerColor = Color(0xFF1C1C1E)
             )
         }
+    }
+}
+
+@Composable
+private fun StrengthSliderItem(
+    label: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    enabled: Boolean,
+    onValueChange: (Float) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = if (enabled) Color.White else Color.Gray,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = valueText,
+                color = if (enabled) Color(0xFF4CD964) else Color.Gray,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            enabled = enabled,
+            colors = SliderDefaults.colors(
+                thumbColor = Color(0xFF4CD964),
+                activeTrackColor = Color(0xFF4CD964),
+                inactiveTrackColor = Color.White.copy(alpha = 0.2f),
+                disabledThumbColor = Color.Gray,
+                disabledActiveTrackColor = Color.Gray
+            )
+        )
     }
 }
 
