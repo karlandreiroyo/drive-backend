@@ -23,7 +23,7 @@ const HOTLINES = [
 ];
 
 /** At most one alert email per recipient in this window, to avoid spam-like bursts. */
-const COOLDOWN_MS = 5 * 60 * 1000;
+const COOLDOWN_MS = 5 * 1000;
 const lastSentAt = new Map<string, number>();
 
 const SAFETY_NOTE =

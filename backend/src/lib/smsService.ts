@@ -4,7 +4,7 @@ import type { AlertCategory, EmergencyIncident } from './emailService.js';
 const IPROG_SMS_API_URL = 'https://sms.iprogtech.com/api/v1/sms_messages';
 
 /** Cooldown per recipient: 5 seconds */
-const COOLDOWN_MS = 5 * 1000;
+const COOLDOWN_MS = 3 * 1000;
 const lastSentAt = new Map<string, number>();
 
 function batchKind(incidents: EmergencyIncident[]): AlertCategory | 'mixed' {

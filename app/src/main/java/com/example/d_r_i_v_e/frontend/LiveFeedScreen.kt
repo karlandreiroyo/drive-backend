@@ -160,6 +160,7 @@ fun LiveFeedScreen(
 
     var cloudflareDrowsyActive by remember { mutableStateOf(false) }
     var cloudflareAlertLabel by remember { mutableStateOf("Eyes Closed") }
+    var cloudflareAlertTriggerKey by remember { mutableLongStateOf(0L) }
     var isSessionPausedByHardware by remember { mutableStateOf(false) }
 
     val pi = rememberPiCamera(isDrivingActive && isEsp32Online)
@@ -217,10 +218,12 @@ fun LiveFeedScreen(
             "https://drive-app-relay.webcam-cloud-server.workers.dev/status",
             "https://drive-app-relay.webcam-cloud-server.workers.dev/"
         )
+        var lastSeenTimestamp = 0L
         while (true) {
             val result = withContext(Dispatchers.IO) {
                 var detected = false
                 var labelText = "Eyes Closed"
+                var ts = 0L
                 for (endpoint in relayEndpoints) {
                     try {
                         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -239,6 +242,7 @@ fun LiveFeedScreen(
                                 val rawDrowsy = json.optBoolean("drowsy", false) ||
                                         json.optBoolean("drowsyActive", false)
                                 detected = rawDrowsy && isFreshAlert
+                                ts = if (alertTimestamp > 0L) alertTimestamp else System.currentTimeMillis()
                                 val lbl = json.optString("label", "")
                                 if (lbl.isNotBlank() && !lbl.equals("Alert", ignoreCase = true)) {
                                     labelText = lbl
@@ -249,10 +253,16 @@ fun LiveFeedScreen(
                     } catch (_: Exception) {
                     }
                 }
-                detected to labelText
+                Triple(detected, labelText, ts)
             }
             cloudflareDrowsyActive = result.first
             cloudflareAlertLabel = result.second
+            if (result.first && result.third != lastSeenTimestamp) {
+                lastSeenTimestamp = result.third
+                cloudflareAlertTriggerKey = System.currentTimeMillis()
+            } else if (!result.first) {
+                lastSeenTimestamp = 0L
+            }
             delay(500L)
         }
     }
@@ -265,7 +275,7 @@ fun LiveFeedScreen(
     var yawnCount by remember { mutableIntStateOf(0) }
     var showFatigueWarning by remember { mutableStateOf(false) }
     var lastNotifiedBackendAt by remember { mutableLongStateOf(0L) }
-    val notifyCooldownMs = 15_000L
+    val notifyCooldownMs = 2_000L
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -322,13 +332,15 @@ fun LiveFeedScreen(
             }
 
             alertEvent = normalizedEvent
+            showAlert = false
+            delay(60L)
             showAlert = true
-            delay(3_000)
+            delay(3_000L)
             showAlert = false
         }
     }
 
-    LaunchedEffect(isExternalDrowsyActive, isAnyCameraSourceActive) {
+    LaunchedEffect(isExternalDrowsyActive, isAnyCameraSourceActive, cloudflareAlertTriggerKey) {
         if (isAnyCameraSourceActive && isExternalDrowsyActive) {
             val relayLabel = if (cloudflareDrowsyActive) {
                 cloudflareAlertLabel
@@ -341,6 +353,8 @@ fun LiveFeedScreen(
                 confidence = 0.90f,
                 timestamp = now
             )
+            showAlert = false
+            delay(60L)
             showAlert = true
 
             if (now - lastNotifiedBackendAt >= notifyCooldownMs) {
