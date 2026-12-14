@@ -49,7 +49,12 @@ import com.example.d_r_i_v_e.backend.routes.DetectionViewModel
 import com.example.d_r_i_v_e.backend.routes.DrivingSessionState
 import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import com.example.d_r_i_v_e.backend.routes.LocalLogStatus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 
 @Composable
@@ -80,7 +85,58 @@ fun LiveFeedScreen(
     val logStatus by detectionViewModel.logStatus.collectAsState()
     val statusMessage by detectionViewModel.statusMessage.collectAsState()
 
-    val isExternalDrowsyActive = hardwareStatus.alertActive || isHardwareAlertActive
+    var cloudflareDrowsyActive by remember { mutableStateOf(false) }
+    var cloudflareAlertLabel by remember { mutableStateOf("Eyes Closed") }
+
+    val pi = rememberPiCamera(isDrivingActive)
+
+    // Direct polling sa drive-app-relay habang naka-Pi Camera / Cloudflare mode
+    LaunchedEffect(isDrivingActive, pi.enabled.value) {
+        if (!isDrivingActive || !pi.enabled.value) {
+            cloudflareDrowsyActive = false
+            return@LaunchedEffect
+        }
+        val relayEndpoints = listOf(
+            "https://drive-app-relay.webcam-cloud-server.workers.dev/status",
+            "https://drive-app-relay.webcam-cloud-server.workers.dev/"
+        )
+        while (true) {
+            val result = withContext(Dispatchers.IO) {
+                var detected = false
+                var labelText = "Eyes Closed"
+                for (endpoint in relayEndpoints) {
+                    try {
+                        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 2000
+                            readTimeout = 2000
+                        }
+                        if (conn.responseCode in 200..299) {
+                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                            if (body.trim().startsWith("{")) {
+                                val json = JSONObject(body)
+                                detected = json.optBoolean("drowsy", false) ||
+                                        json.optBoolean("drowsyActive", false)
+                                val lbl = json.optString("label", "")
+                                if (lbl.isNotBlank() && !lbl.equals("Alert", ignoreCase = true)) {
+                                    labelText = lbl
+                                }
+                                break
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Try next endpoint
+                    }
+                }
+                detected to labelText
+            }
+            cloudflareDrowsyActive = result.first
+            cloudflareAlertLabel = result.second
+            delay(500L)
+        }
+    }
+
+    val isExternalDrowsyActive = hardwareStatus.alertActive || isHardwareAlertActive || cloudflareDrowsyActive
 
     var showAlert by remember { mutableStateOf(false) }
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
@@ -125,7 +181,6 @@ fun LiveFeedScreen(
         }
     }
 
-    // Trigger top banner kapag may local ML Kit detection OR Cloudflare/Pi Camera drowsiness alert (kahit Close: 1)
     LaunchedEffect(lastEvent, isDrivingActive) {
         if (!isDrivingActive || lastEvent == null) {
             if (!isExternalDrowsyActive) {
@@ -157,7 +212,11 @@ fun LiveFeedScreen(
 
     LaunchedEffect(isExternalDrowsyActive, isDrivingActive) {
         if (isDrivingActive && isExternalDrowsyActive) {
-            val relayLabel = hardwareStatus.message?.takeIf { it.isNotBlank() } ?: "Eyes Closed"
+            val relayLabel = if (cloudflareDrowsyActive) {
+                cloudflareAlertLabel
+            } else {
+                hardwareStatus.message?.takeIf { it.isNotBlank() } ?: "Eyes Closed"
+            }
             alertEvent = DetectionEvent(
                 label = relayLabel,
                 confidence = 0.90f,
@@ -168,8 +227,6 @@ fun LiveFeedScreen(
             showAlert = false
         }
     }
-
-    val pi = rememberPiCamera(isDrivingActive)
 
     Box(
         modifier = Modifier
@@ -385,6 +442,7 @@ fun LiveFeedScreen(
                             if (isDrivingActive) {
                                 showAlert = false
                                 showFatigueWarning = false
+                                cloudflareDrowsyActive = false
                                 detectionViewModel.finishSession { message ->
                                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                 }
