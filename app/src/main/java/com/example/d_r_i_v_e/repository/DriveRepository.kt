@@ -71,6 +71,7 @@ class DriveRepository internal constructor(
         if (outcome is SyncOutcome.Unauthorized) throw writeFailure(outcome)
 
         val acknowledged = outcome is SyncOutcome.Success && trip.id in outcome.response.tripsSynced
+        Log.d(TAG, "Trip startup acknowledged=$acknowledged outcome=${outcome.javaClass.simpleName}")
         if (!acknowledged) {
             Log.w(TAG, "Trip startup queued locally; outcome=${outcome.javaClass.simpleName}, acknowledged=false")
         }
@@ -138,6 +139,10 @@ class DriveRepository internal constructor(
                     if (incident.id in response.emailSentIds) incidentDao.markEmailSent(listOf(incident.id))
                 }
             }
+            Log.d(
+                TAG,
+                "Incident upload done: acked=$incidentAcknowledged emailSent=${incident.id in response.emailSentIds}"
+            )
             if (!incidentAcknowledged) Log.w(TAG, "Incident saved locally; server acknowledgement missing")
             incident.copy(
                 isSynced = incidentAcknowledged,
@@ -165,7 +170,12 @@ class DriveRepository internal constructor(
             destination = destination
         )
 
-        when (val outcome = upload(tripRequest(completedTrip))) {
+        // Timeout so a hung network call can never hold writeMutex forever.
+        val outcome = withTimeoutOrNull(FINISH_UPLOAD_TIMEOUT_MS) {
+            upload(tripRequest(completedTrip))
+        } ?: SyncOutcome.ConnectionFailed("Trip finish upload timed out.")
+
+        when (outcome) {
             is SyncOutcome.Success -> {
                 requireAck(outcome.response.tripsSynced, tripId, "trip")
                 tripDao.finish(
@@ -290,13 +300,19 @@ class DriveRepository internal constructor(
             val trips = tripDao.unsyncedTrips(userId).take(MAX_TRIPS)
             val incidents = incidentDao.unsyncedIncidents(userId).take(MAX_INCIDENTS)
             val deletes = tripDao.pendingDeletes(userId).take(MAX_DELETES)
-            val outcome = SyncApiClient.sync(
-                SyncRequestDto(
-                    trips = trips.map { it.toSyncDto() },
-                    incidents = incidents.map { it.toSyncDto() },
-                    deleteTripIds = deletes.map { it.id }
+
+            // Timeout so a hung sync can never hold writeMutex forever
+            // (which would block recordIncident/startTrip and freeze detection).
+            val outcome = withTimeoutOrNull(SYNC_TIMEOUT_MS) {
+                SyncApiClient.sync(
+                    SyncRequestDto(
+                        trips = trips.map { it.toSyncDto() },
+                        incidents = incidents.map { it.toSyncDto() },
+                        deleteTripIds = deletes.map { it.id }
+                    )
                 )
-            )
+            } ?: return@withLock SyncOutcome.ConnectionFailed("Sync timed out.")
+
             if (outcome !is SyncOutcome.Success) return@withLock outcome
 
             val response = outcome.response
@@ -392,6 +408,8 @@ class DriveRepository internal constructor(
         private const val TAG = "DriveRepository"
         private const val START_UPLOAD_TIMEOUT_MS = 5_000L
         private const val INCIDENT_UPLOAD_TIMEOUT_MS = 5_000L
+        private const val FINISH_UPLOAD_TIMEOUT_MS = 8_000L
+        private const val SYNC_TIMEOUT_MS = 30_000L
         private const val MAX_TRIPS = 100
         private const val MAX_INCIDENTS = 300
         private const val MAX_DELETES = 100

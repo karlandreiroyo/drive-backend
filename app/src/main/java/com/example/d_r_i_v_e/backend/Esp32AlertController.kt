@@ -82,6 +82,7 @@ class Esp32AlertController(
                     if (drowsyStartMs < 0) drowsyStartMs = now
                     val elapsed = now - drowsyStartMs
                     if (elapsed >= DROWSY_THRESHOLD_MS && alertInFlight.compareAndSet(false, true)) {
+                        Log.d(TAG, "Drowsy for ${elapsed}ms -> sending ALERT to hardware")
                         scope.launch { tryAlert(requestGeneration) }
                     }
                 } else {
@@ -92,6 +93,7 @@ class Esp32AlertController(
             AlertState.ALERTING -> {
                 if (alertStartMs > 0 && (now - alertStartMs) >= ALERT_DURATION_MS) {
                     if (clearInFlight.compareAndSet(false, true)) {
+                        Log.d(TAG, "Alert duration reached -> sending CLEAR to hardware")
                         scope.launch { tryClear(requestGeneration, enteringCooldown = true) }
                     }
                 }
@@ -136,7 +138,11 @@ class Esp32AlertController(
         try {
             requestMutex.withLock {
                 if (requestGeneration != generation.get() || !monitoringEnabled) return@withLock
-                val baseUrl = baseUrlProvider().trimEnd('/')
+                val baseUrl = safeBaseUrl()
+                if (baseUrl == null) {
+                    Log.w(TAG, "tryAlert() skipped - no valid base URL")
+                    return@withLock
+                }
                 val success = sendTriggerWithRetry(baseUrl, turnOn = true)
                 if (requestGeneration != generation.get() || !monitoringEnabled) return@withLock
                 if (success) {
@@ -148,6 +154,10 @@ class Esp32AlertController(
                     Log.w(TAG, "tryAlert() exhausted retries - staying IDLE")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "tryAlert() crashed unexpectedly", e)
         } finally {
             alertInFlight.set(false)
         }
@@ -157,7 +167,11 @@ class Esp32AlertController(
         try {
             requestMutex.withLock {
                 if (!forced && requestGeneration != generation.get()) return@withLock
-                val baseUrl = baseUrlProvider().trimEnd('/')
+                val baseUrl = safeBaseUrl()
+                if (baseUrl == null) {
+                    Log.w(TAG, "tryClear() skipped - no valid base URL")
+                    return@withLock
+                }
                 val success = sendTriggerWithRetry(baseUrl, turnOn = false)
                 if (!forced && requestGeneration != generation.get()) return@withLock
                 if (success) {
@@ -177,15 +191,32 @@ class Esp32AlertController(
                     Log.w(TAG, "tryClear() exhausted retries - alertActive stays true")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "tryClear() crashed unexpectedly", e)
         } finally {
             clearInFlight.set(false)
         }
     }
 
+    /** Hindi dapat mag-crash ang app kung pumalya ang URL provider. */
+    private fun safeBaseUrl(): String? =
+        runCatching { baseUrlProvider().trim().trimEnd('/') }
+            .onFailure { Log.e(TAG, "baseUrlProvider failed: ${it.message}") }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
     private suspend fun sendTriggerWithRetry(baseUrl: String, turnOn: Boolean): Boolean =
         withContext(Dispatchers.IO) {
             val isCloud = baseUrl.startsWith("https://", ignoreCase = true)
-            val activeClient = if (isCloud) cloudClient else localClient
+            val activeClient = try {
+                if (isCloud) cloudClient else localClient
+            } catch (e: Exception) {
+                // hal. walang Wi-Fi network para sa WifiSocketFactory
+                Log.e(TAG, "HTTP client init failed: ${e.javaClass.simpleName}: ${e.message}")
+                return@withContext false
+            }
             val targetUrl = if (isCloud) "$baseUrl/update" else "$baseUrl/${if (turnOn) "alert" else "clear"}"
 
             repeat(MAX_RETRIES) { attempt ->

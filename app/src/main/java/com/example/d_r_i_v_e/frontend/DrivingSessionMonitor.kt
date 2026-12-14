@@ -15,6 +15,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,7 @@ import com.example.d_r_i_v_e.ml.HeuristicDriverMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -43,6 +45,7 @@ import java.util.concurrent.atomic.AtomicLong
 private const val TAG = "DrivingSessionMonitor"
 private const val ANALYSIS_INTERVAL_MS = 140L // ~7 FPS para hindi mag-overheat/lag kahit matagal ang biyahe
 private const val HARDWARE_PING_INTERVAL_MS = 250L
+private const val FRAME_FRESH_MS = 1_000L // kapag mas luma pa rito ang huling frame, hindi na ituturing na drowsy
 private const val CAMERA_STARTUP_GRACE_MS = 2_500L
 
 @Composable
@@ -58,12 +61,17 @@ fun DrivingSessionMonitor(
 
     val localAlertManager = if (isActive) rememberLocalAlertManager() else null
     val alertScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
-    val lastHardwareSignalAt = remember { AtomicLong(0L) }
     val sessionReadyAt = remember { AtomicLong(0L) }
+
+    // Huling estado mula sa camera frames; binabasa ng heartbeat sa ibaba.
+    val latestDrowsy = remember { AtomicBoolean(false) }
+    val lastFrameAt = remember { AtomicLong(0L) }
 
     DisposableEffect(isActive, alertController) {
         if (isActive) {
             sessionReadyAt.set(SystemClock.elapsedRealtime() + CAMERA_STARTUP_GRACE_MS)
+            latestDrowsy.set(false)
+            lastFrameAt.set(0L)
             alertController.reset()
             onDispose {
                 sessionReadyAt.set(0L)
@@ -75,7 +83,23 @@ fun DrivingSessionMonitor(
         }
     }
 
+    // Heartbeat papunta sa ESP32: tuloy-tuloy ang ping kahit walang mukha/frame,
+    // para hindi mag-FAILSAFE_TIMEOUT ang hardware habang aktibo ang session.
+    LaunchedEffect(isActive, alertController) {
+        if (!isActive) return@LaunchedEffect
+        while (true) {
+            delay(HARDWARE_PING_INTERVAL_MS)
+            val now = SystemClock.elapsedRealtime()
+            val frameIsFresh = now - lastFrameAt.get() < FRAME_FRESH_MS
+            val gracePassed = now >= sessionReadyAt.get()
+            val shouldAlert = frameIsFresh && gracePassed && latestDrowsy.get()
+            runCatching { alertController.onReading(shouldAlert, alertScope) }
+                .onFailure { Log.w(TAG, "Hardware ping failed: ${it.message}") }
+        }
+    }
+
     val handleEvent: (DetectionResult) -> Unit = { result ->
+        Log.d(TAG, "handleEvent ${result.label}, session=${detectionViewModel.sessionState.value}")
         if (detectionViewModel.sessionState.value == DrivingSessionState.Active) {
             val gracePassed = SystemClock.elapsedRealtime() >= sessionReadyAt.get()
             if (gracePassed) {
@@ -90,17 +114,8 @@ fun DrivingSessionMonitor(
 
     val handleFrame: (DriverMonitorFrame) -> Unit = { frame ->
         detectionViewModel.onMonitorFrame(frame)
-        if (detectionViewModel.sessionState.value == DrivingSessionState.Active) {
-            val gracePassed = SystemClock.elapsedRealtime() >= sessionReadyAt.get()
-            val isAlertTriggered = gracePassed && frame.drowsy
-            val now = SystemClock.elapsedRealtime()
-            val prev = lastHardwareSignalAt.get()
-            if (isAlertTriggered || now - prev >= HARDWARE_PING_INTERVAL_MS) {
-                if (lastHardwareSignalAt.compareAndSet(prev, now)) {
-                    alertController.onReading(isAlertTriggered, alertScope)
-                }
-            }
-        }
+        latestDrowsy.set(frame.drowsy)
+        lastFrameAt.set(SystemClock.elapsedRealtime())
     }
     val onFrame by rememberUpdatedState(handleFrame)
 

@@ -49,6 +49,7 @@ import com.example.d_r_i_v_e.backend.routes.DetectionViewModel
 import com.example.d_r_i_v_e.backend.routes.DrivingSessionState
 import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import com.example.d_r_i_v_e.backend.routes.LocalLogStatus
+import com.example.d_r_i_v_e.ml.DetectionResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -58,9 +59,22 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
-private const val BACKEND_DETECTIONS_URL = "https://YOUR-BACKEND-URL/api/detections"
-private const val DEFAULT_ACTIVE_USER_ID = 1
 private const val CAMERA_STARTUP_GRACE_MS = 3_500L
+
+/**
+ * Pinakamababang gap sa pagitan ng dalawang Pi-detected incident na ise-save
+ * sa trip history (at magti-trigger ng email/SMS). Pinipigilan nito ang spam
+ * kapag tuloy-tuloy ang pag-post ng Pi habang nakapikit ang driver.
+ */
+private const val PI_INCIDENT_COOLDOWN_MS = 8_000L
+
+/** Resulta ng isang poll sa Cloudflare relay. */
+private data class RelayPollResult(
+    val detected: Boolean,
+    val label: String,
+    val timestamp: Long,
+    val confidence: Float
+)
 
 private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
     withContext(Dispatchers.IO) {
@@ -97,35 +111,10 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
     }
 }
 
-private suspend fun notifyBackendDetection(
-    userId: Int,
-    detectionType: String,
-    confidence: Float,
-    deviceTimestamp: Long
-) {
-    if (BACKEND_DETECTIONS_URL.contains("YOUR-BACKEND-URL")) return
-    withContext(Dispatchers.IO) {
-        try {
-            val conn = (URL(BACKEND_DETECTIONS_URL)
-                .openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json")
-                doOutput = true
-                connectTimeout = 3000
-                readTimeout = 3000
-            }
-            val payload = JSONObject().apply {
-                put("userId", userId)
-                put("detectionType", detectionType)
-                put("confidence", confidence.toDouble())
-                put("deviceTimestamp", deviceTimestamp)
-            }.toString()
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            conn.responseCode
-            conn.disconnect()
-        } catch (_: Exception) {
-        }
-    }
+/** Ginagawang pare-pareho ang label ng Pi sa mga label ng on-device detector. */
+private fun normalizePiLabel(raw: String): String {
+    val t = raw.trim().lowercase()
+    return if (t.contains("yawn")) "Yawn" else "Drowsiness"
 }
 
 @Composable
@@ -161,6 +150,7 @@ fun LiveFeedScreen(
 
     var cloudflareDrowsyActive by remember { mutableStateOf(false) }
     var cloudflareAlertLabel by remember { mutableStateOf("Eyes Closed") }
+    var cloudflareAlertConfidence by remember { mutableFloatStateOf(0.90f) }
     var cloudflareAlertTriggerKey by remember { mutableLongStateOf(0L) }
     var isSessionPausedByHardware by remember { mutableStateOf(false) }
 
@@ -231,11 +221,13 @@ fun LiveFeedScreen(
             "https://drive-app-relay.webcam-cloud-server.workers.dev/"
         )
         var lastSeenTimestamp = 0L
+        var lastRejectedTimestamp = -1L
         while (true) {
             val result = withContext(Dispatchers.IO) {
                 var detected = false
                 var labelText = "Eyes Closed"
                 var ts = 0L
+                var conf = 0.90f
                 for (endpoint in relayEndpoints) {
                     try {
                         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -253,11 +245,24 @@ fun LiveFeedScreen(
                                 val isFreshAlert = alertTimestamp > 0L && alertTimestamp >= freshWindowStart
                                 val rawDrowsy = json.optBoolean("drowsy", false) ||
                                         json.optBoolean("drowsyActive", false)
+                                if (rawDrowsy && !isFreshAlert && alertTimestamp != lastRejectedTimestamp) {
+                                    // Kung lumalabas ito habang nagde-detect ang Pi, ang orasan ng Pi
+                                    // (o ang unit ng timestamp) ang hindi tugma sa phone.
+                                    lastRejectedTimestamp = alertTimestamp
+                                    Log.w(
+                                        "LiveFeedScreen",
+                                        "Relay drowsy=true ignored as stale: relayTs=$alertTimestamp phoneWindowStart=$freshWindowStart"
+                                    )
+                                }
                                 detected = rawDrowsy && isFreshAlert
                                 ts = if (alertTimestamp > 0L) alertTimestamp else 0L
                                 val lbl = json.optString("label", "")
                                 if (lbl.isNotBlank() && !lbl.equals("Alert", ignoreCase = true)) {
                                     labelText = lbl
+                                }
+                                val c = json.optDouble("confidence", 0.0)
+                                if (c.isFinite() && c > 0.0) {
+                                    conf = c.toFloat().coerceIn(0f, 1f)
                                 }
                                 break
                             }
@@ -265,14 +270,15 @@ fun LiveFeedScreen(
                     } catch (_: Exception) {
                     }
                 }
-                Triple(detected, labelText, ts)
+                RelayPollResult(detected, labelText, ts, conf)
             }
-            cloudflareDrowsyActive = result.first
-            cloudflareAlertLabel = result.second
-            if (result.first && result.third > 0L && result.third != lastSeenTimestamp) {
-                lastSeenTimestamp = result.third
+            cloudflareDrowsyActive = result.detected
+            cloudflareAlertLabel = result.label
+            cloudflareAlertConfidence = result.confidence
+            if (result.detected && result.timestamp > 0L && result.timestamp != lastSeenTimestamp) {
+                lastSeenTimestamp = result.timestamp
                 cloudflareAlertTriggerKey = System.currentTimeMillis()
-            } else if (!result.first) {
+            } else if (!result.detected) {
                 lastSeenTimestamp = 0L
             }
             delay(500L)
@@ -287,8 +293,7 @@ fun LiveFeedScreen(
     var alertEvent by remember { mutableStateOf<DetectionEvent?>(null) }
     var yawnCount by remember { mutableIntStateOf(0) }
     var showFatigueWarning by remember { mutableStateOf(false) }
-    var lastNotifiedBackendAt by remember { mutableLongStateOf(0L) }
-    val notifyCooldownMs = 2_000L
+    var lastPiIncidentAt by remember { mutableLongStateOf(0L) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -361,6 +366,25 @@ fun LiveFeedScreen(
                 hardwareStatus.message?.takeIf { it.isNotBlank() } ?: "Eyes Closed"
             }
             val now = System.currentTimeMillis()
+
+            // AYOS: dati, ang detection ng Pi ay nagpapakita lang ng banner at walang tawag sa
+            // recordIncident, kaya hindi ito napupunta sa Trip History, email, o SMS.
+            // Ginagawa ito BAGO ang mga delay para hindi ma-cancel kapag may bagong trigger.
+            // Para lang sa Pi/relay detection (hindi sa phone camera na may sariling recorder).
+            if (pi.enabled.value && cloudflareDrowsyActive &&
+                now - lastPiIncidentAt >= PI_INCIDENT_COOLDOWN_MS
+            ) {
+                lastPiIncidentAt = now
+                Log.d("LiveFeedScreen", "Recording Pi detection: $relayLabel")
+                detectionViewModel.onDetection(
+                    DetectionResult(
+                        label = normalizePiLabel(relayLabel),
+                        confidence = cloudflareAlertConfidence
+                    ),
+                    fromRelay = true
+                )
+            }
+
             alertEvent = DetectionEvent(
                 label = relayLabel,
                 confidence = 0.90f,
@@ -369,18 +393,6 @@ fun LiveFeedScreen(
             showAlert = false
             delay(60L)
             showAlert = true
-
-            if (now - lastNotifiedBackendAt >= notifyCooldownMs) {
-                lastNotifiedBackendAt = now
-                scope.launch {
-                    notifyBackendDetection(
-                        userId = DEFAULT_ACTIVE_USER_ID,
-                        detectionType = relayLabel,
-                        confidence = 0.90f,
-                        deviceTimestamp = now
-                    )
-                }
-            }
         } else if (!isExternalDrowsyActive) {
             showAlert = false
         }

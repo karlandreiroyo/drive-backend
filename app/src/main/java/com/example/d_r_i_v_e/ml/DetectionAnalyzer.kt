@@ -36,9 +36,13 @@ class DetectionAnalyzer(
             val update = monitor.analyze(image)
             update.frame?.let(onFrame)
             val event = update.event ?: return
-            if (now - lastAlertAt.get() < alertCooldownMs) return
+            if (now - lastAlertAt.get() < alertCooldownMs) {
+                Log.d(TAG, "Event ${event.label} dropped by analyzer cooldown")
+                return
+            }
             lastAlertAt.set(now)
 
+            Log.d(TAG, "Event fired: ${event.label} ${event.confidence}")
             onEvent(event)
         } catch (t: Throwable) {
             Log.w(TAG, "Frame analysis failed", t)

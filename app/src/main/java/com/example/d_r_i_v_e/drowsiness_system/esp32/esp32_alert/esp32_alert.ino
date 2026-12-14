@@ -60,6 +60,7 @@ const unsigned int MAX_LINE_LEN = 120;
 // ---- State ----
 bool alertActive = false;
 bool alertFromSerial = false;
+bool alertFromCloud = false;   // BAGO: alam natin kung galing sa cloud ang kasalukuyang alert
 bool lastCloudDrowsy = false;
 bool lastCloudTest = false;
 bool localTestActive = false;
@@ -146,6 +147,7 @@ void startAlert(bool fromSerial) {
     lastCommandTime = millis();
   }
   alertFromSerial = fromSerial;
+  alertFromCloud = false; // ang cloud poll ang magse-set nito pagkatapos tumawag dito
 
   if (!alertActive) {
     alertActive = true;
@@ -154,12 +156,14 @@ void startAlert(bool fromSerial) {
 
     setOutputs(true);
     setLEDs(true);
+    Serial.printf("--> startAlert (source=%s)\n", fromSerial ? "SERIAL" : "HTTP/CLOUD");
     broadcast("ALERT_ON");
   }
 }
 
 void stopAlert() {
   alertActive = false;
+  alertFromCloud = false;
   pulseOn = false;
   lastCloudDrowsy = false;
   lastCloudTest = false;
@@ -172,6 +176,7 @@ void stopAlert() {
 
 void failSafeStop(const char *reason) {
   alertActive = false;
+  alertFromCloud = false;
   pulseOn = false;
   lastCloudDrowsy = false;
   lastCloudTest = false;
@@ -352,6 +357,7 @@ void pollCloudflareRelay() {
           if (!lastCloudDrowsy) {
             Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
             startAlert(false);
+            alertFromCloud = true; // BAGO: markahan na galing sa cloud
           }
         } else if (lastCloudDrowsy) {
           Serial.println("--> CLOUD RELAY: Drowsy = FALSE (Clearing alert)");
@@ -376,6 +382,8 @@ void pollCloudflareRelay() {
         }
         lastCloudTest = cloudTest;
       }
+    } else {
+      Serial.printf("--> CLOUD RELAY: HTTP %d\n", httpCode);
     }
 
     http.end();
@@ -468,9 +476,10 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
-  wifiMulti.addAP("Dace", "Shin09666741206");
-  wifiMulti.addAP("PiCam", "12345678");
-  wifiMulti.addAP("Mosh", "09666741206");
+  // PALITAN ng sarili mong Wi-Fi credentials
+  wifiMulti.addAP("YOUR_WIFI_1", "YOUR_PASSWORD_1");
+  wifiMulti.addAP("YOUR_WIFI_2", "YOUR_PASSWORD_2");
+  wifiMulti.addAP("YOUR_WIFI_3", "YOUR_PASSWORD_3");
 
   Serial.println("Scanning for available Wi-Fi networks...");
   wifiMulti.run();
@@ -546,10 +555,14 @@ void loop() {
     Serial.println("--> TEST_ALERT_OFF");
   }
 
-  if ((alertActive || lastCloudTest) && !localTestActive &&
+  // BINAGO: ang stale-cloud timeout ay para lang sa alert na GALING SA CLOUD.
+  // Dati, ang lumang lastCloudAlertSeenAt ay nagpapahinto agad sa mga bagong
+  // alert mula sa local HTTP (/alert), kaya biglang tumatahimik ang hardware.
+  bool cloudDriven = (alertActive && alertFromCloud) || lastCloudTest;
+  if (cloudDriven && !localTestActive &&
       lastCloudAlertSeenAt > 0 &&
-      now - lastCloudAlertSeenAt >= CLOUD_STALE_TIMEOUT_MS &&
-      !alertFromSerial) {
+      now - lastCloudAlertSeenAt >= CLOUD_STALE_TIMEOUT_MS) {
+    Serial.println("--> CLOUD STALE: walang bagong cloud signal, stopping alert");
     stopAlert();
   }
 

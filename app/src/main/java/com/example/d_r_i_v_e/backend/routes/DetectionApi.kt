@@ -72,20 +72,26 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile
     private var activeTrip: TripEntity? = null
 
-    /** Sets lastEvent and schedules it to clear if no newer detection arrives. */
-    private fun publishLastEvent(event: DetectionEvent) {
+    /**
+     * Sets lastEvent and schedules it to clear if no newer detection arrives.
+     * [relayClearOnExpire] = false for events that came FROM the relay (Pi camera),
+     * so we never overwrite the relay's state that the Pi owns.
+     */
+    private fun publishLastEvent(event: DetectionEvent, relayClearOnExpire: Boolean = true) {
         _lastEvent.value = event
         lastEventClearJob?.cancel()
         lastEventClearJob = viewModelScope.launch {
             delay(LAST_EVENT_TTL_MS)
             if (_lastEvent.value === event) {
                 _lastEvent.value = null
-                relayToCloudflare(
-                    drowsy = false,
-                    label = "Active Monitoring",
-                    confidence = 0f,
-                    timestamp = System.currentTimeMillis()
-                )
+                if (relayClearOnExpire) {
+                    relayToCloudflare(
+                        drowsy = false,
+                        label = "Active Monitoring",
+                        confidence = 0f,
+                        timestamp = System.currentTimeMillis()
+                    )
+                }
             }
         }
     }
@@ -169,12 +175,18 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun onDetection(result: DetectionResult) {
+    /**
+     * @param fromRelay true kapag ang detection ay galing sa Pi camera sa pamamagitan ng
+     * Cloudflare relay. Hindi na ito ibabalik sa relay (iwas infinite loop) at hindi
+     * ire-reset ng TTL ang relay state na pag-aari ng Pi.
+     */
+    fun onDetection(result: DetectionResult, fromRelay: Boolean = false) {
         val trip = activeTrip
         if (trip == null) {
             Log.w(TAG, "Cannot save incident: activeTrip is null (sessionState=${_sessionState.value}). Ensure a driving session was started.")
             return
         }
+        Log.d(TAG, "onDetection ${result.label} conf=${result.confidence} fromRelay=$fromRelay")
         val event = DetectionEvent(
             label = result.label,
             confidence = result.confidence,
@@ -184,13 +196,15 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             if (activeTrip?.id != trip.id || _sessionState.value != DrivingSessionState.Active) return@launch
             _sessionDetectionCount.update { it + 1 }
-            publishLastEvent(event)
-            relayToCloudflare(
-                drowsy = true,
-                label = event.label,
-                confidence = event.confidence,
-                timestamp = event.timestamp
-            )
+            publishLastEvent(event, relayClearOnExpire = !fromRelay)
+            if (!fromRelay) {
+                relayToCloudflare(
+                    drowsy = true,
+                    label = event.label,
+                    confidence = event.confidence,
+                    timestamp = event.timestamp
+                )
+            }
             _sessionIncidents.update { (it + event).takeLast(500) }
             _logStatus.value = LocalLogStatus.Saving
             try {
