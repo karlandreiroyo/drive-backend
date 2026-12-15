@@ -62,6 +62,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
+private const val TAG = "LiveFeedScreen"
 private const val CAMERA_STARTUP_GRACE_MS = 3_500L
 
 /**
@@ -78,12 +79,13 @@ private const val PI_INCIDENT_COOLDOWN_MS = 8_000L
  */
 private const val VOICE_ALERT_COOLDOWN_MS = 3_000L
 
-/** Resulta ng isang poll sa Cloudflare relay. */
+/** Resulta ng isang poll sa Cloudflare relay kasama ang verbose diagnostic status. */
 private data class RelayPollResult(
     val detected: Boolean,
     val label: String,
     val timestamp: Long,
-    val confidence: Float
+    val confidence: Float,
+    val detail: String
 )
 
 private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
@@ -101,9 +103,11 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
             }
             val clearPayload = """{"drowsy":false,"label":"$reasonLabel","confidence":0,"smsSentOnline":false,"timestamp":$now}"""
             clearConn.outputStream.use { it.write(clearPayload.toByteArray(Charsets.UTF_8)) }
-            clearConn.responseCode
+            val code = clearConn.responseCode
+            Log.d(TAG, "Relay clear response ($reasonLabel): HTTP $code")
             clearConn.disconnect()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Relay clear failed ($reasonLabel): ${e.message}")
         }
 
         // Local mode lang kailangan ng direct ESP32 /clear. Sa cloud relay, ang
@@ -119,9 +123,11 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
                     connectTimeout = 1200
                     readTimeout = 1200
                 }
-                localClear.responseCode
+                val localCode = localClear.responseCode
+                Log.d(TAG, "Local ESP32 /clear response: HTTP $localCode")
                 localClear.disconnect()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "Local ESP32 /clear skipped/failed ($baseUrl): ${e.message}")
             }
         }
     }
@@ -170,6 +176,7 @@ fun LiveFeedScreen(
     var cloudflareAlertLabel by remember { mutableStateOf("Eyes Closed") }
     var cloudflareAlertConfidence by remember { mutableFloatStateOf(0.90f) }
     var cloudflareAlertTriggerKey by remember { mutableLongStateOf(0L) }
+    var relayVerboseStatus by remember { mutableStateOf("Relay idle (waiting for active Pi session)") }
     var isSessionPausedByHardware by remember { mutableStateOf(false) }
 
     val pi = rememberPiCamera(isDrivingActive && isEsp32Online)
@@ -200,8 +207,24 @@ fun LiveFeedScreen(
         cameraStartupGraceReady = false
         cloudflareDrowsyActive = false
         if (isAnyCameraSourceActive) {
+            relayVerboseStatus = "Startup grace active (${CAMERA_STARTUP_GRACE_MS / 1000.0}s warm-up before alerts)…"
+            Log.d(TAG, "Camera startup grace started (${CAMERA_STARTUP_GRACE_MS}ms), piEnabled=${pi.enabled.value}")
             delay(CAMERA_STARTUP_GRACE_MS)
             cameraStartupGraceReady = true
+            relayVerboseStatus = if (pi.enabled.value) {
+                "Grace complete — polling Cloudflare relay for Pi detections…"
+            } else {
+                "Grace complete — local phone camera analyzer ready."
+            }
+            Log.d(TAG, "Camera startup grace ready=true")
+        } else {
+            relayVerboseStatus = when {
+                !isDrivingActive -> "Session inactive — start driving session to monitor."
+                !isEsp32Online -> "ESP32 offline — reconnect hardware controller."
+                isSessionPausedByHardware -> "Session paused — ESP32 connection lost."
+                !pi.enabled.value && !hasCameraPermission -> "Camera permission required for phone cam."
+                else -> "Camera source standby."
+            }
         }
     }
 
@@ -210,6 +233,7 @@ fun LiveFeedScreen(
             cloudflareDrowsyActive = false
             if (isDrivingActive && !isSessionPausedByHardware) {
                 isSessionPausedByHardware = true
+                Log.w(TAG, "ESP32 went OFFLINE during active session; pausing monitoring.")
                 Toast.makeText(
                     context,
                     "Warning: ESP32 went OFFLINE. Driving session paused.",
@@ -218,6 +242,7 @@ fun LiveFeedScreen(
             }
         } else if (isSessionPausedByHardware) {
             isSessionPausedByHardware = false
+            Log.d(TAG, "ESP32 reconnected; resuming active session.")
         }
     }
 
@@ -234,9 +259,11 @@ fun LiveFeedScreen(
             return@LaunchedEffect
         }
 
+        relayVerboseStatus = "Clearing stale relay state & waiting for ${CAMERA_STARTUP_GRACE_MS / 1000.0}s startup grace…"
         clearRemoteAndLocalAlertState("Alert")
         delay(CAMERA_STARTUP_GRACE_MS)
         val freshWindowStart = System.currentTimeMillis()
+        Log.d(TAG, "Started Cloudflare relay polling at freshWindowStart=$freshWindowStart")
 
         val relayEndpoints = listOf(
             "https://drive-app-relay.webcam-cloud-server.workers.dev/status",
@@ -250,6 +277,7 @@ fun LiveFeedScreen(
                 var labelText = "Eyes Closed"
                 var ts = 0L
                 var conf = 0.90f
+                var diagnostic = "No reachable relay endpoint returned valid JSON"
                 for (endpoint in relayEndpoints) {
                     try {
                         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -259,7 +287,8 @@ fun LiveFeedScreen(
                             connectTimeout = 2000
                             readTimeout = 2000
                         }
-                        if (conn.responseCode in 200..299) {
+                        val code = conn.responseCode
+                        if (code in 200..299) {
                             val body = conn.inputStream.bufferedReader().use { it.readText() }
                             if (body.trim().startsWith("{")) {
                                 val json = JSONObject(body)
@@ -272,7 +301,7 @@ fun LiveFeedScreen(
                                     // (o ang unit ng timestamp) ang hindi tugma sa phone.
                                     lastRejectedTimestamp = alertTimestamp
                                     Log.w(
-                                        "LiveFeedScreen",
+                                        TAG,
                                         "Relay drowsy=true ignored as stale: relayTs=$alertTimestamp phoneWindowStart=$freshWindowStart"
                                     )
                                 }
@@ -286,20 +315,32 @@ fun LiveFeedScreen(
                                 if (c.isFinite() && c > 0.0) {
                                     conf = c.toFloat().coerceIn(0f, 1f)
                                 }
+                                diagnostic = when {
+                                    detected -> "Relay ACTIVE detection: label=$labelText, conf=${String.format(Locale.US, "%.2f", conf)}, ts=$ts"
+                                    rawDrowsy && !isFreshAlert -> "Relay drowsy=true ignored (stale ts=$alertTimestamp < window=$freshWindowStart)"
+                                    else -> "Relay healthy (HTTP $code) — no active drowsiness (ts=$ts)"
+                                }
                                 break
+                            } else {
+                                diagnostic = "Relay HTTP $code returned non-JSON payload"
                             }
+                        } else {
+                            diagnostic = "Relay endpoint returned HTTP $code"
                         }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        diagnostic = "Relay poll error (${e.javaClass.simpleName}): ${e.message}"
                     }
                 }
-                RelayPollResult(detected, labelText, ts, conf)
+                RelayPollResult(detected, labelText, ts, conf, diagnostic)
             }
             cloudflareDrowsyActive = result.detected
             cloudflareAlertLabel = result.label
             cloudflareAlertConfidence = result.confidence
+            relayVerboseStatus = result.detail
             if (result.detected && result.timestamp > 0L && result.timestamp != lastSeenTimestamp) {
                 lastSeenTimestamp = result.timestamp
                 cloudflareAlertTriggerKey = System.currentTimeMillis()
+                Log.d(TAG, "New relay detection triggerKey=$cloudflareAlertTriggerKey (${result.detail})")
             } else if (!result.detected) {
                 lastSeenTimestamp = 0L
             }
@@ -324,7 +365,7 @@ fun LiveFeedScreen(
         permissionRequestInFlight = false
         hasCameraPermission = granted
         permissionDenied = !granted
-        Log.d("LiveFeedScreen", "Camera permission granted=$granted")
+        Log.d(TAG, "Camera permission granted=$granted")
         if (granted && isEsp32Online) detectionViewModel.startSession()
     }
 
@@ -398,7 +439,7 @@ fun LiveFeedScreen(
                 now - lastPiIncidentAt >= PI_INCIDENT_COOLDOWN_MS
             ) {
                 lastPiIncidentAt = now
-                Log.d("LiveFeedScreen", "Recording Pi detection: $relayLabel")
+                Log.d(TAG, "Recording Pi detection: label=$relayLabel, conf=$cloudflareAlertConfidence")
                 detectionViewModel.onDetection(
                     DetectionResult(
                         label = normalizePiLabel(relayLabel),
@@ -406,6 +447,9 @@ fun LiveFeedScreen(
                     ),
                     fromRelay = true
                 )
+            } else if (pi.enabled.value && cloudflareDrowsyActive) {
+                val remainingSec = ((PI_INCIDENT_COOLDOWN_MS - (now - lastPiIncidentAt)) / 1000.0)
+                Log.d(TAG, "Pi incident cooldown active (${String.format(Locale.US, "%.1f", remainingSec)}s left); skipping duplicate log.")
             }
 
             alertEvent = DetectionEvent(
@@ -420,9 +464,10 @@ fun LiveFeedScreen(
             // ang camera; ang cooldown ay hindi pinapaulit ang iisang detection.
             if (cameraStartupGraceReady && now - lastVoiceAlertAt >= VOICE_ALERT_COOLDOWN_MS) {
                 lastVoiceAlertAt = now
+                Log.d(TAG, "Triggering AI voice alert: label=$relayLabel, conf=$cloudflareAlertConfidence")
                 runCatching {
                     alertManager?.triggerDetectionAlert(relayLabel, cloudflareAlertConfidence)
-                }.onFailure { Log.w("LiveFeedScreen", "Relay voice alert failed: ${it.message}") }
+                }.onFailure { Log.w(TAG, "Relay voice alert failed: ${it.message}") }
             }
             showAlert = false
             delay(60L)
@@ -501,22 +546,28 @@ fun LiveFeedScreen(
                                     .padding(8.dp)
                             )
                         } else {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Filled.PhotoCamera,
                                     contentDescription = "Camera Stream",
                                     tint = Color.White.copy(alpha = 0.3f),
                                     modifier = Modifier.size(64.dp)
                                 )
-                                if (permissionDenied) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = "Camera permission is required.",
-                                        color = Color(0xFFFF4C4C),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = when {
+                                        permissionDenied -> "Camera permission is required to use the phone camera stream."
+                                        !isEsp32Online -> "Waiting for ESP32 alert controller connection before starting camera stream."
+                                        !isDrivingActive -> "Camera preview standing by — tap Start Driving Session to begin."
+                                        else -> "Camera feed inactive."
+                                    },
+                                    color = if (permissionDenied) Color(0xFFFF4C4C) else Color.White.copy(alpha = 0.6f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
                         }
 
@@ -581,7 +632,7 @@ fun LiveFeedScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "ESP32 Offline — Session paused. Reconnect hardware to resume.",
+                                text = "ESP32 Offline — Session paused. Reconnect hardware controller to resume.",
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -623,6 +674,9 @@ fun LiveFeedScreen(
                         isEsp32Online = isEsp32Online,
                         isPaused = isSessionPausedByHardware,
                         isExternalDrowsyActive = isExternalDrowsyActive,
+                        isPiCameraMode = pi.enabled.value,
+                        graceReady = cameraStartupGraceReady,
+                        relayDetail = relayVerboseStatus,
                         permissionDenied = permissionDenied,
                         logStatus = logStatus,
                         statusMessage = statusMessage
@@ -630,17 +684,21 @@ fun LiveFeedScreen(
 
                     val hardwareNote = when {
                         isExternalDrowsyActive ->
-                            "Drowsy alert active (buzzer + vibration + SMS)"
+                            "Drowsy alert active ($cloudflareAlertLabel · ${String.format(Locale.US, "%.0f%%", cloudflareAlertConfidence * 100)} confidence) — buzzer, vibration, voice & SMS/email dispatched"
                         !isEsp32Online ->
-                            "Connect ESP32 to hotspot/Wi-Fi to enable monitoring"
+                            "ESP32 hardware controller is offline — connect to hotspot/Wi-Fi to enable live monitoring"
+                        isDrivingActive && pi.enabled.value ->
+                            relayVerboseStatus
                         else -> null
                     }
                     if (hardwareNote != null) {
                         Text(
                             text = hardwareNote,
                             color = if (isExternalDrowsyActive) Color(0xFFFF6B6B)
-                            else Color.White.copy(alpha = 0.6f),
+                            else Color.White.copy(alpha = 0.65f),
                             fontSize = 10.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         )
                     }
@@ -649,15 +707,15 @@ fun LiveFeedScreen(
                         Text(
                             text = buildString {
                                 append(detectionCount)
-                                append(if (detectionCount == 1) " detection" else " detections")
+                                append(if (detectionCount == 1) " incident logged in trip" else " incidents logged in trip")
                                 append(" · ")
                                 append(logLabel(logStatus))
-                                if (logStatus == LocalLogStatus.SavedOffline) append(" · Sync pending")
+                                if (logStatus == LocalLogStatus.SavedOffline) append(" · Queued for sync")
                             },
                             color = if (logStatus == LocalLogStatus.Failed) {
                                 Color(0xFFFF6B6B)
                             } else {
-                                Color.White.copy(alpha = 0.5f)
+                                Color.White.copy(alpha = 0.55f)
                             },
                             fontSize = 10.sp,
                             modifier = Modifier.align(Alignment.CenterHorizontally)
@@ -671,6 +729,7 @@ fun LiveFeedScreen(
                                 showFatigueWarning = false
                                 cloudflareDrowsyActive = false
                                 isSessionPausedByHardware = false
+                                Log.d(TAG, "Stopping driving session and clearing remote/local alert state.")
                                 scope.launch {
                                     clearRemoteAndLocalAlertState("Session Stopped")
                                 }
@@ -687,6 +746,7 @@ fun LiveFeedScreen(
                                     return@Button
                                 }
                                 if (pi.enabled.value) {
+                                    Log.d(TAG, "Starting driving session in Pi Camera / Cloudflare mode.")
                                     detectionViewModel.startSession()
                                 } else {
                                     hasCameraPermission = ContextCompat.checkSelfPermission(
@@ -694,6 +754,7 @@ fun LiveFeedScreen(
                                     ) == PackageManager.PERMISSION_GRANTED
                                     permissionDenied = false
                                     if (hasCameraPermission) {
+                                        Log.d(TAG, "Starting driving session in local phone camera mode.")
                                         detectionViewModel.startSession()
                                     } else {
                                         permissionRequestInFlight = true
@@ -726,7 +787,7 @@ fun LiveFeedScreen(
                             text = when {
                                 permissionRequestInFlight -> "Waiting for camera permission…"
                                 sessionState == DrivingSessionState.Starting -> "Starting Driving Session…"
-                                sessionState == DrivingSessionState.Stopping -> "Saving Trip…"
+                                sessionState == DrivingSessionState.Stopping -> "Saving Trip & Incidents…"
                                 isDrivingActive -> "Stop Driving Session"
                                 !isEsp32Online -> "Start Driving Session (ESP32 Offline)"
                                 else -> "Start Driving Session"
@@ -892,6 +953,9 @@ private fun LiveStatusBanner(
     isEsp32Online: Boolean,
     isPaused: Boolean,
     isExternalDrowsyActive: Boolean,
+    isPiCameraMode: Boolean,
+    graceReady: Boolean,
+    relayDetail: String,
     permissionDenied: Boolean,
     logStatus: LocalLogStatus,
     statusMessage: String?
@@ -910,17 +974,28 @@ private fun LiveStatusBanner(
     ) {
         Text(
             text = when {
-                sessionState == DrivingSessionState.Starting -> "Starting session - preparing trip…"
-                sessionState == DrivingSessionState.Stopping -> "Saving trip…"
-                permissionDenied -> "Camera permission is required to start monitoring."
+                sessionState == DrivingSessionState.Starting ->
+                    "Starting session — initializing trip record and alert controller…"
+                sessionState == DrivingSessionState.Stopping ->
+                    "Stopping session — finalizing trip summary and syncing incidents…"
+                permissionDenied ->
+                    "Camera permission denied — grant permission to start phone camera monitoring."
                 logStatus == LocalLogStatus.Failed ->
-                    statusMessage ?: "Couldn't start the session."
+                    statusMessage ?: "Session log error — check local storage or network connection."
                 isDrivingActive && (!isEsp32Online || isPaused) ->
-                    "Session Paused - Readings Unavailable (ESP32 Offline)"
-                !isEsp32Online -> "Readings Unavailable"
-                isDrivingActive && isDrowsyNow -> "Session Active - Drowsiness Detected"
-                isDrivingActive -> "Session Active - Monitoring…"
-                else -> "Readings Unavailable"
+                    "Session Paused — ESP32 controller offline; live sensor readings suspended."
+                !isEsp32Online ->
+                    "Readings Unavailable — ESP32 controller is disconnected."
+                isDrivingActive && !graceReady ->
+                    "Session Active — Camera startup grace period in progress (preventing false triggers)…"
+                isDrivingActive && isDrowsyNow ->
+                    "Session Active — Drowsiness Alert Triggered (${if (isPiCameraMode) "Pi/Relay" else "Local Cam"})"
+                isDrivingActive && isPiCameraMode ->
+                    "Session Active — Monitoring via Pi Camera & Cloudflare Relay ($relayDetail)"
+                isDrivingActive ->
+                    "Session Active — Monitoring driver via local phone camera…"
+                else ->
+                    "Readings Unavailable — Tap Start Driving Session to begin monitoring."
             },
             color = when {
                 logStatus == LocalLogStatus.Failed || permissionDenied -> Color(0xFFFF6B6B)
@@ -929,8 +1004,10 @@ private fun LiveStatusBanner(
                 isDrivingActive -> Color(0xFF4CD964)
                 else -> Color.White.copy(alpha = 0.7f)
             },
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -959,11 +1036,11 @@ private fun LiveTripDurationFooter(
 
     Text(
         text = when {
-            isDrivingActive && isPaused -> "Trip Duration: ${formatTripDuration(elapsedSeconds)} (Paused)"
-            isDrivingActive -> "Trip Duration: ${formatTripDuration(elapsedSeconds)}"
-            else -> "Trip Duration: --:--:--"
+            isDrivingActive && isPaused -> "Trip Duration: ${formatTripDuration(elapsedSeconds)} (Paused — ESP32 Offline)"
+            isDrivingActive -> "Trip Duration: ${formatTripDuration(elapsedSeconds)} (Active)"
+            else -> "Trip Duration: --:--:-- (Idle)"
         },
-        color = Color.White.copy(alpha = 0.5f),
+        color = Color.White.copy(alpha = 0.55f),
         fontSize = 11.sp,
         modifier = modifier
     )
@@ -1036,7 +1113,7 @@ private fun DetectionAlertBanner(
 
 private fun logLabel(status: LocalLogStatus): String = when (status) {
     LocalLogStatus.Idle -> ""
-    LocalLogStatus.Saving -> "Saving…"
+    LocalLogStatus.Saving -> "Saving incident…"
     LocalLogStatus.SavedOnline -> "Saved online"
     LocalLogStatus.SavedOffline -> "Saved locally"
     LocalLogStatus.Failed -> "Save failed"

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.os.SystemClock
 import android.telephony.SmsManager
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -47,7 +48,9 @@ internal data class PiCameraState(
     val isPlaying: Boolean = false,
     val ipError: Boolean = false,
     val player: ExoPlayer? = null,
-    val cloudFrame: Bitmap? = null
+    val cloudFrame: Bitmap? = null,
+    /** Buong detalye ng huling kabiguan ng stream: endpoint, handshake, bytes, frames, attempt. */
+    val errorDetail: String? = null
 )
 
 @UnstableApi
@@ -80,6 +83,19 @@ internal class PiCameraController(context: Context) {
     private var alertMonitorJob: Job? = null
     private var retryCount = 0
     private var lastLocalSmsSentAt = 0L
+
+    // BAGO: diagnostiko ng bawat cloud WebSocket attempt para makita sa Live Feed
+    // ang eksaktong dahilan kung bakit walang frames, hindi lang "Pi Camera Offline".
+    private var cloudWsUrl: String? = null
+    private var cloudHandshakeStartedAt = 0L
+    private var cloudHandshakeMs = 0L
+    private var cloudOpenAt = 0L
+    private var cloudBytesReceived = 0L
+    private var cloudFramesReceived = 0L
+    private var cloudHttpCode = 0
+    private var cloudBufferedBytes = 0
+    private var cloudFramesExtracted = 0
+    private var cloudDecodeFailed = 0
 
     private fun isCloudTarget(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -358,6 +374,7 @@ internal class PiCameraController(context: Context) {
                     isRequested = true,
                     isBusy = false,
                     ipError = false,
+                    errorDetail = null,
                     message = "Connecting to Cloudflare camera…"
                 )
             }
@@ -409,7 +426,7 @@ internal class PiCameraController(context: Context) {
         releasePlayer()
         syncSessionContactsToRelay(active = false)
         val address = piToStop
-        _state.update { it.copy(isRequested = false, isBusy = address != null) }
+        _state.update { it.copy(isRequested = false, isBusy = address != null, errorDetail = null) }
         if (address == null) {
             _state.update { it.copy(message = "Cloudflare camera disconnected") }
             return null
@@ -453,14 +470,36 @@ internal class PiCameraController(context: Context) {
             .replaceFirst("https://", "wss://", ignoreCase = true)
             .replaceFirst("http://", "ws://", ignoreCase = true)
 
+        cloudWsUrl = normalizedUrl
+        cloudHandshakeStartedAt = SystemClock.elapsedRealtime()
+        cloudHandshakeMs = 0L
+        cloudOpenAt = 0L
+        cloudBytesReceived = 0L
+        cloudFramesReceived = 0L
+        cloudHttpCode = 0
+        cloudBufferedBytes = 0
+        cloudFramesExtracted = 0
+        cloudDecodeFailed = 0
+
         val request = Request.Builder().url(normalizedUrl).build()
         watchForCloudVideo(normalizedUrl, requestGeneration)
 
         activeWebSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                cloudHttpCode = response.code
+                cloudHandshakeMs = SystemClock.elapsedRealtime() - cloudHandshakeStartedAt
+                cloudOpenAt = SystemClock.elapsedRealtime()
                 scope.launch {
                     if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
-                    _state.update { it.copy(message = "Waiting for Pi 5 frames…") }
+                    _state.update {
+                        it.copy(
+                            message = "Waiting for Pi 5 frames…",
+                            errorDetail = cloudAttemptSummary(
+                                failure = "connected; no JPEG frame from the Pi publisher yet",
+                                waiting = true
+                            )
+                        )
+                    }
                 }
             }
 
@@ -470,22 +509,28 @@ internal class PiCameraController(context: Context) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (response != null) cloudHttpCode = response.code
+                val exact = "${t.javaClass.simpleName}: ${t.message ?: "no message"}" +
+                        (response?.let { " (HTTP ${it.code} ${it.message.trim()})" } ?: "")
                 scope.launch {
                     if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
-                    retryCloudWebSocket(normalizedUrl, requestGeneration, t.message ?: "WebSocket error")
+                    retryCloudWebSocket(normalizedUrl, requestGeneration, exact)
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val exact = "WebSocket closed by relay: code=$code" +
+                        if (reason.isNotBlank()) " reason=\"$reason\"" else " (no close reason)"
                 scope.launch {
                     if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
-                    retryCloudWebSocket(normalizedUrl, requestGeneration, "Stream closed ($code)")
+                    retryCloudWebSocket(normalizedUrl, requestGeneration, exact)
                 }
             }
         })
     }
 
     private fun handleIncomingCloudBytes(chunk: ByteArray, wsUrl: String, requestGeneration: Long) {
+        cloudBytesReceived += chunk.size
         // Direct single-frame JPEG check (FF D8 ... FF D9)
         if (chunk.size >= 4 &&
             chunk[0] == 0xFF.toByte() && chunk[1] == 0xD8.toByte() &&
@@ -521,7 +566,13 @@ internal class PiCameraController(context: Context) {
     }
 
     private fun decodeAndPublishFrame(jpegBytes: ByteArray, wsUrl: String, requestGeneration: Long) {
-        val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return
+        cloudFramesExtracted++
+        val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+        if (bitmap == null) {
+            cloudDecodeFailed++
+            return
+        }
+        cloudBufferedBytes = 0
         scope.launch {
             if (!isCurrent(requestGeneration)) return@launch
             retryCount = 0
@@ -530,7 +581,8 @@ internal class PiCameraController(context: Context) {
                 it.copy(
                     cloudFrame = bitmap,
                     isPlaying = true,
-                    message = "Pi camera live (Cloudflare)"
+                    message = "Pi camera live (Cloudflare)",
+                    errorDetail = null
                 )
             }
         }
@@ -539,27 +591,67 @@ internal class PiCameraController(context: Context) {
     private fun watchForCloudVideo(wsUrl: String, requestGeneration: Long) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            delay(10_000)
-            retryCloudWebSocket(wsUrl, requestGeneration, "No frames received from Pi 5")
+            delay(CLOUD_FRAME_WATCHDOG_MS)
+            val partial = if (cloudBufferedBytes > 0) " ($cloudBufferedBytes B ng di-kumpletong JPEG sa buffer)" else ""
+            retryCloudWebSocket(
+                wsUrl,
+                requestGeneration,
+                "No complete JPEG frame from the Pi in ${CLOUD_FRAME_WATCHDOG_MS / 1000}s$partial " +
+                        "(bytes so far: $cloudBytesReceived)"
+            )
         }
     }
 
     private fun retryCloudWebSocket(wsUrl: String, requestGeneration: Long, error: String) {
         if (!isCurrent(requestGeneration)) return
         Log.w(TAG, "Cloud WS $wsUrl error=$error")
+        cloudBufferedBytes = synchronized(mjpegBuffer) { mjpegBuffer.size() }
+        val detail = cloudAttemptSummary(error)
         releaseCloudWebSocket()
         playbackJob?.cancel()
         if (retryCount >= MAX_RETRIES) {
             _state.update {
-                it.copy(message = "Cloudflare stream failed after 5 retries. $error. Toggle Pi camera off/on to retry.")
+                it.copy(
+                    message = "Cloudflare stream failed after $MAX_RETRIES retries: $error",
+                    errorDetail = detail + "\nToggle the Pi camera off and on again to retry."
+                )
             }
             return
         }
         retryCount++
-        _state.update { it.copy(message = "Cloudflare retry $retryCount/$MAX_RETRIES in 2 seconds…") }
+        _state.update {
+            it.copy(
+                message = "Cloudflare retry $retryCount/$MAX_RETRIES in 2 seconds: $error",
+                errorDetail = detail
+            )
+        }
         playbackJob = scope.launch {
             delay(2_000)
             if (isCurrent(requestGeneration)) startCloudWebSocket(wsUrl, requestGeneration)
+        }
+    }
+
+    /** Buong larawan ng kasalukuyang cloud attempt: handshake, daloy ng bytes, endpoint. */
+    private fun cloudAttemptSummary(failure: String, waiting: Boolean = false): String {
+        val opened = cloudOpenAt > 0L
+        val heldSec = if (opened) (SystemClock.elapsedRealtime() - cloudOpenAt) / 1000 else 0L
+        val handshake = when {
+            opened -> "WebSocket open: HTTP ${if (cloudHttpCode > 0) cloudHttpCode else 101} after ${cloudHandshakeMs}ms"
+            cloudHttpCode > 0 -> "Handshake rejected by relay: HTTP $cloudHttpCode"
+            else -> "Handshake never completed (DNS / TLS / 10s connect timeout)"
+        }
+        val flow = when {
+            cloudBytesReceived == 0L && opened -> "relay accepted the socket but forwarded 0 bytes"
+            cloudBytesReceived == 0L -> "no data at all from the relay"
+            cloudFramesExtracted == 0 -> "$cloudBytesReceived B received, 0 JPEG boundaries (FFD8/FFD9) found"
+            else -> "$cloudBytesReceived B received · $cloudFramesExtracted JPEGs · $cloudDecodeFailed undecodable"
+        }
+        return buildString {
+            appendLine(failure)
+            appendLine(handshake)
+            if (opened) appendLine("socket held open for ${heldSec}s${if (waiting) "" else " before this failure"}")
+            appendLine(flow)
+            append("attempt ${retryCount + 1}/${MAX_RETRIES + 1} · ${cloudWsUrl ?: "no endpoint"}")
         }
     }
 
@@ -659,6 +751,7 @@ internal class PiCameraController(context: Context) {
     private companion object {
         const val TAG = "PiCameraController"
         const val MAX_RETRIES = 5
+        const val CLOUD_FRAME_WATCHDOG_MS = 10_000L
         const val PREFS_NAME = "drive_pi_camera_prefs"
         const val KEY_CLOUD_URL = "cloud_ws_url"
         const val KEY_CACHED_DRIVER_NAME = "cached_driver_name"

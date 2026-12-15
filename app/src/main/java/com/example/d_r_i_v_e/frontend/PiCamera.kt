@@ -48,6 +48,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -135,7 +136,7 @@ private fun piSummary(enabled: Boolean, isDrivingActive: Boolean, state: PiCamer
         !enabled -> "Pi Camera Offline" to PiTone.Off
         state.ipError -> "Invalid Pi address" to PiTone.Error
         state.isPlaying -> "Live · $targetLabel" to PiTone.Ok
-        state.isFailure() -> "Pi Camera Offline" to PiTone.Error
+        state.isFailure() -> (if (state.isRequested) state.message else "Pi Camera Offline") to PiTone.Error
         state.isBusy || state.isRequested -> state.message to PiTone.Pending
         state.message == "Pi connected" -> "Connected · starts with session" to PiTone.Ok
         !isDrivingActive -> "Pi Camera Offline · Starts with session" to PiTone.Off
@@ -332,15 +333,41 @@ internal fun PiCameraMainPreview(handle: PiCameraHandle, modifier: Modifier = Mo
         }
 
         if (!state.isPlaying) {
-            if (state.isRequested && !state.isFailure() && !state.message.contains("retry", ignoreCase = true)) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(36.dp),
-                        color = Color.White,
-                        strokeWidth = 3.dp
+            if (state.isRequested) {
+                // BAGO: sa "waiting for Pi 5 frames" na estado, ipinapakita ang eksaktong
+                // dahilan (endpoint, handshake, bytes, frames, attempt) sa halip na ang
+                // generic na "Pi Camera Offline".
+                val exhausted = state.message.contains("failed after", ignoreCase = true)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 20.dp)
+                ) {
+                    if (!exhausted) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(36.dp),
+                            color = Color.White,
+                            strokeWidth = 3.dp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    Text(
+                        text = state.message,
+                        color = if (state.isFailure()) Color(0xFFFF6B6B) else Color.LightGray,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(state.message, color = Color.LightGray, fontSize = 12.sp)
+                    val detail = state.errorDetail
+                    if (detail != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = detail,
+                            color = Color(0xFFB0B3B8),
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             } else {
                 Text(
