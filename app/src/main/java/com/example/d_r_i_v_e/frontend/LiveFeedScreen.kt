@@ -44,6 +44,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.d_r_i_v_e.alerts.LocalAlertManager
+import com.example.d_r_i_v_e.alerts.rememberLocalAlertManager
+import com.example.d_r_i_v_e.backend.Esp32Service
 import com.example.d_r_i_v_e.backend.routes.DetectionEvent
 import com.example.d_r_i_v_e.backend.routes.DetectionViewModel
 import com.example.d_r_i_v_e.backend.routes.DrivingSessionState
@@ -67,6 +70,13 @@ private const val CAMERA_STARTUP_GRACE_MS = 3_500L
  * kapag tuloy-tuloy ang pag-post ng Pi habang nakapikit ang driver.
  */
 private const val PI_INCIDENT_COOLDOWN_MS = 8_000L
+
+/**
+ * Pinakamababang gap sa pagitan ng dalawang sinasabing boses para sa iisang
+ * tuloy-tuloy na drowsy state. Mas maikli sa incident cooldown dahil ang
+ * pagbigkas ay hindi sumusulat sa database.
+ */
+private const val VOICE_ALERT_COOLDOWN_MS = 3_000L
 
 /** Resulta ng isang poll sa Cloudflare relay. */
 private data class RelayPollResult(
@@ -96,17 +106,23 @@ private suspend fun clearRemoteAndLocalAlertState(reasonLabel: String) {
         } catch (_: Exception) {
         }
 
-        try {
-            val localClear = (URL("http://192.168.68.122/clear")
-                .openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("Cache-Control", "no-store")
-                connectTimeout = 1200
-                readTimeout = 1200
+        // Local mode lang kailangan ng direct ESP32 /clear. Sa cloud relay, ang
+        // POST sa /update sa itaas na ang nagse-set ng drowsy=false, kaya ang
+        // hardcoded LAN IP ay basta timeout lang sa bawat transition.
+        val baseUrl = runCatching { Esp32Service.getBaseUrl() }.getOrNull().orEmpty()
+        if (baseUrl.startsWith("http://", ignoreCase = true)) {
+            try {
+                val localClear = (URL("$baseUrl/clear")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("Cache-Control", "no-store")
+                    connectTimeout = 1200
+                    readTimeout = 1200
+                }
+                localClear.responseCode
+                localClear.disconnect()
+            } catch (_: Exception) {
             }
-            localClear.responseCode
-            localClear.disconnect()
-        } catch (_: Exception) {
         }
     }
 }
@@ -125,7 +141,9 @@ fun LiveFeedScreen(
     onTabDashboardClick: () -> Unit = {},
     onTabCameraClick: () -> Unit = {},
     onTabMapClick: () -> Unit = {},
-    onTabSettingsClick: () -> Unit = {}
+    onTabSettingsClick: () -> Unit = {},
+    // Iisa lang ang gamitin na TextToSpeech engine kasama ng DrivingSessionMonitor.
+    sharedAlertManager: LocalAlertManager? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -155,6 +173,10 @@ fun LiveFeedScreen(
     var isSessionPausedByHardware by remember { mutableStateOf(false) }
 
     val pi = rememberPiCamera(isDrivingActive && isEsp32Online)
+
+    // Fallback lang kung hindi nag-pass ng shared engine ang AppNavigation; sa
+    // normal na daloy iisa lang ang TextToSpeech na nabubuo sa buong session.
+    val alertManager = sharedAlertManager ?: if (isDrivingActive) rememberLocalAlertManager() else null
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -294,6 +316,7 @@ fun LiveFeedScreen(
     var yawnCount by remember { mutableIntStateOf(0) }
     var showFatigueWarning by remember { mutableStateOf(false) }
     var lastPiIncidentAt by remember { mutableLongStateOf(0L) }
+    var lastVoiceAlertAt by remember { mutableLongStateOf(0L) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -390,6 +413,17 @@ fun LiveFeedScreen(
                 confidence = 0.90f,
                 timestamp = now
             )
+            // AYOS: dati, ang boses (TextToSpeech) ay tumatawag lang sa
+            // DrivingSessionMonitor na camera-frame path, kaya tahimik ang
+            // Pi/Cloudflare detection kahit may banner at naka-record na incident.
+            // Ang grace window ay iniiwasan ang maagang boses habang nagbo-boost
+            // ang camera; ang cooldown ay hindi pinapaulit ang iisang detection.
+            if (cameraStartupGraceReady && now - lastVoiceAlertAt >= VOICE_ALERT_COOLDOWN_MS) {
+                lastVoiceAlertAt = now
+                runCatching {
+                    alertManager?.triggerDetectionAlert(relayLabel, cloudflareAlertConfidence)
+                }.onFailure { Log.w("LiveFeedScreen", "Relay voice alert failed: ${it.message}") }
+            }
             showAlert = false
             delay(60L)
             showAlert = true

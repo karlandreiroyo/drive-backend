@@ -7,6 +7,7 @@ import com.example.d_r_i_v_e.backend.routes.HardwareConnection
 import com.example.d_r_i_v_e.backend.routes.HardwareStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,8 +29,15 @@ object Esp32Service {
     const val CLOUD_RELAY_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev"
     const val DEFAULT_BASE_URL = CLOUD_RELAY_URL
 
-    // Kapag lumampas ng 8 segundo mula sa huling heartbeat ng ESP32 -> OFFLINE
-    private const val HEARTBEAT_TIMEOUT_MS = 8_000L
+    // Kapag lumampas ng 20 segundo mula sa huling heartbeat ng ESP32 -> OFFLINE.
+    // Dati 8s: ang board ay nagsi-poll ng relay every 2-4s (at may 11-30s na
+    // agwat kapag TLS handshake), kaya paulit-ulit na "ESP32 Offline" kahit
+    // buhay pa rin ang board — at hindi makapagsimula ng session ang Live Feed.
+    private const val HEARTBEAT_TIMEOUT_MS = 20_000L
+
+    // Ilang segundo ang patuloy na POST sa /test-alert, at gaano kapalit.
+    private const val CLOUD_TEST_HOLD_MS = 7_000L
+    private const val CLOUD_TEST_REPOST_MS = 900L
 
     val isAlertActive = AtomicBoolean(false)
 
@@ -318,27 +326,44 @@ object Esp32Service {
         val isCloud = isCloudRelay(baseUrl)
         val activeClient = if (isCloud) cloudClient else localClient
 
-        try {
-            val request = if (isCloud) {
-                val emptyBody = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
-                Request.Builder().url("$baseUrl/test-alert").post(emptyBody).build()
-            } else {
-                Request.Builder().url("$baseUrl/test").get().build()
-            }
-
-            activeClient.newCall(request).execute().use { response ->
-                val respBody = response.body?.string().orEmpty()
-                if (response.isSuccessful) {
-                    Result.success(respBody)
-                } else {
-                    Result.failure(httpError(response.code, respBody))
+        if (!isCloud) {
+            return@withContext runCatching {
+                val request = Request.Builder().url("$baseUrl/test").get().build()
+                activeClient.newCall(request).execute().use { response ->
+                    val respBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) throw httpError(response.code, respBody)
+                    respBody
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
         }
+
+        // Ang relay flag ay nag expire pagkatapos ng ~2.5s at ang ESP32 ay
+        // nagsi-scan ng hanggang ilang segundo bawat poll, kaya ang isang POST
+        // ay madaling hindi makita. Padalhan ng ~7s na re-POST para makasiguro
+        // na may rising edge na nahuli; sa board, isang nakitang "true" ay
+        // sapat na para sa buong 2.5s na test.
+        var lastError: Throwable? = null
+        val deadline = System.currentTimeMillis() + CLOUD_TEST_HOLD_MS
+        var posted = false
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                val emptyBody = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
+                val request = Request.Builder().url("$baseUrl/test-alert").post(emptyBody).build()
+                activeClient.newCall(request).execute().use { response ->
+                    val respBody = response.body?.string().orEmpty()
+                    if (response.isSuccessful) posted = true
+                    else lastError = httpError(response.code, respBody)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+            delay(CLOUD_TEST_REPOST_MS)
+        }
+
+        if (posted) Result.success("test-alert held for ${CLOUD_TEST_HOLD_MS}ms")
+        else Result.failure(lastError ?: IOException("ESP32 test-alert unreachable via relay"))
     }
 
     private suspend fun sendCommand(path: String, turnOn: Boolean): Result<String> =

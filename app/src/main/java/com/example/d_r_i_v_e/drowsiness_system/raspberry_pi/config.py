@@ -80,3 +80,22 @@ DEVICE_USER_ID = os.environ.get("DEVICE_USER_ID", "40")
 DEVICE_API_KEY = os.environ.get("DEVICE_API_KEY", "c410909fb3fda8f5f30328a38f88c71759c0a36ecd0cdfca")
 HEARTBEAT_INTERVAL = 2.0   # seconds between status posts to the backend
 BACKEND_TIMEOUT = 3.0      # give up on a backend POST after this many seconds
+
+# --------------------------------------------------------------------------- #
+# Cloud video relay (needed for the app's "Raspberry Pi camera" live preview).
+# The phone joins the same room as role=receiver; the Pi must join as
+# role=sender or the app receives zero frames and reports it offline.
+# Override from the environment so a rotated token never lands in git:
+#   export CLOUD_STREAM_TOKEN="..."
+#   export CLOUD_STREAM_ENABLED=0     # set to 0 to run detection without streaming
+# --------------------------------------------------------------------------- #
+CLOUD_STREAM_ENABLED = os.environ.get("CLOUD_STREAM_ENABLED", "1") != "0"
+CLOUD_STREAM_URL = os.environ.get(
+    "CLOUD_STREAM_URL",
+    "wss://webcam-cloud-server.webcam-cloud-server.workers.dev/ws"
+    f"?role=sender&token={os.environ.get('CLOUD_STREAM_TOKEN', '12345678')}"
+    f"&room={os.environ.get('CLOUD_STREAM_ROOM', 'drivecam-ml')}",
+)
+CLOUD_STREAM_FPS = 10.0        # frames per second pushed to the relay
+CLOUD_STREAM_JPEG_QUALITY = 70 # lower = less upstream bandwidth
+CLOUD_STREAM_SCALE = 1.0       # 0.5 halves both dimensions (quarter the pixels)

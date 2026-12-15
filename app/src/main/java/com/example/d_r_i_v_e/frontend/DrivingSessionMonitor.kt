@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.d_r_i_v_e.alerts.LocalAlertManager
 import com.example.d_r_i_v_e.alerts.rememberLocalAlertManager
 import com.example.d_r_i_v_e.backend.Esp32AlertController
 import com.example.d_r_i_v_e.backend.routes.DetectionViewModel
@@ -52,14 +53,17 @@ private const val CAMERA_STARTUP_GRACE_MS = 2_500L
 fun DrivingSessionMonitor(
     detectionViewModel: DetectionViewModel,
     alertController: Esp32AlertController,
-    previewSurface: Preview.SurfaceProvider?
+    previewSurface: Preview.SurfaceProvider?,
+    // Pinapasa mula sa AppNavigation para iisa lang ang TextToSpeech engine sa
+    // buong session (kailangan din ng LiveFeedScreen para sa Pi/relay voice).
+    sharedAlertManager: LocalAlertManager? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val sessionState by detectionViewModel.sessionState.collectAsState()
     val isActive = sessionState == DrivingSessionState.Active
 
-    val localAlertManager = if (isActive) rememberLocalAlertManager() else null
+    val localAlertManager = sharedAlertManager ?: if (isActive) rememberLocalAlertManager() else null
     val alertScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     val sessionReadyAt = remember { AtomicLong(0L) }
 

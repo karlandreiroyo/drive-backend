@@ -358,28 +358,29 @@ fun SettingsScreen(
                                         onClick = {
                                             scope.launch {
                                                 isTestingAlert = true
+                                                statusNote = "Testing vibration & buzzer…"
+                                                Toast.makeText(
+                                                    context,
+                                                    "Testing vibration & sound (2.5s)…",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                                 // Save latest slider values first so the test uses current sliders
                                                 Esp32Service.saveAlertStrength(
                                                     motorIntensity = motorIntensity.roundToInt(),
                                                     buzzerVolume = buzzerVolume.roundToInt(),
                                                     buzzerTone = buzzerTone.roundToInt()
                                                 )
+                                                // Cloud mode: naghihintay ng ~7s dahil ang
+                                                // relay flag ay 2.5s lang ang buhay.
                                                 val testRes = Esp32Service.triggerTestAlert()
-                                                testRes.onSuccess {
-                                                    statusNote = "Testing vibration & buzzer for 2.5s…"
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Testing vibration & sound (2.5s)…",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }.onFailure { err ->
+                                                testRes.onFailure { err ->
+                                                    statusNote = null
                                                     Toast.makeText(
                                                         context,
                                                         "Test failed: ${err.message}",
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
-                                                delay(2_600L)
                                                 isTestingAlert = false
                                             }
                                         },

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.d_r_i_v_e.alerts.rememberLocalAlertManager
 import com.example.d_r_i_v_e.backend.AuthSession
 import com.example.d_r_i_v_e.backend.AuthViewModel
 import com.example.d_r_i_v_e.backend.Esp32AlertController
@@ -237,11 +238,16 @@ fun AppNavigation() {
         }
     }
 
+    // Iisang TextToSpeech/vibration engine para sa lahat ng detection source:
+    // pinapasa sa DrivingSessionMonitor (camera) at LiveFeedScreen (Pi/relay).
+    val sharedAlertManager = if (isDrivingActive) rememberLocalAlertManager() else null
+
     // Patuloy na naka-bind sa background kahit null ang previewSurface (kapag lumipat sa ibang tab)
     DrivingSessionMonitor(
         detectionViewModel = detectionViewModel,
         alertController = alertController,
-        previewSurface = previewSurface
+        previewSurface = previewSurface,
+        sharedAlertManager = sharedAlertManager
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -436,6 +442,7 @@ fun AppNavigation() {
                 "liveFeed" -> LiveFeedScreen(
                     hardwareStatus = hardwareStatus,
                     isHardwareAlertActive = isHardwareAlertActive,
+                    sharedAlertManager = sharedAlertManager,
                     onPreviewSurfaceChanged = { previewSurface = it },
                     onTabDashboardClick = { navigateTo("dashboard") },
                     onTabCameraClick = { navigateTo("liveFeed") },

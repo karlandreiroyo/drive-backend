@@ -33,6 +33,7 @@ from ultralytics import YOLO
 
 import config
 from backend_link import BackendLink
+from cloud_stream import CloudStream
 from serial_link import SerialLink
 
 # False (default): the app owns the ESP32 alert. True: the Pi sends DROWSY_ALERT / CLEAR_ALERT.
@@ -92,6 +93,7 @@ def main():
     link = None
     backend = None
     cam = None
+    stream = None
     frame_count = 0
 
     try:
@@ -140,6 +142,20 @@ def main():
             fps=getattr(config, "CAMERA_FPS", 30),
         )
         infer_size = getattr(config, "INFER_IMGSZ", 224)
+
+        # --- Cloud video relay (the phone's live preview joins this room) ---
+        if getattr(config, "CLOUD_STREAM_ENABLED", True):
+            stream = CloudStream(
+                config.CLOUD_STREAM_URL,
+                fps=getattr(config, "CLOUD_STREAM_FPS", 10.0),
+                jpeg_quality=getattr(config, "CLOUD_STREAM_JPEG_QUALITY", 70),
+                scale=getattr(config, "CLOUD_STREAM_SCALE", 1.0),
+                logger=lambda msg: print(f"[stream] {msg}"),
+            )
+            stream.start()
+        else:
+            print("Cloud video streaming disabled (CLOUD_STREAM_ENABLED=0).")
+
         print("Live detection started. Press Q in the video window to exit.")
 
         drowsy_streak = 0
@@ -156,6 +172,8 @@ def main():
                 time.sleep(0.01)
                 continue
             frame_count += 1
+            if stream is not None:
+                stream.publish(frame_bgr)  # pre-overlay copy; never blocks inference
 
             # --- Inference (classification: top-1 class + confidence) ---
             results = model(frame_bgr, verbose=False, imgsz=infer_size)
@@ -272,6 +290,11 @@ def main():
             link.stop()
         if backend is not None:
             backend.stop()
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001
+                pass
         if cam is not None:
             try:
                 cam.stop()

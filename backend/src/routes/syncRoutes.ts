@@ -208,21 +208,28 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
             }
         }
 
-        let emailSentIds: string[] = [];
-        try {
-            emailSentIds = await dispatchEmergencyNotifications(userId);
-        } catch (notifyErr: unknown) {
-            console.error('[sync] Alert notification dispatch failed:', notifyErr);
-        }
-
-        return res.json({
+        // Ang email/SMS ay maaaring umabot ng sampung segundo (SMTP + SMS gateway).
+        // Dati, hintayin bago mag-respone, kaya nag-time-out ang 5s upload ng phone
+        // at nanatiling "sync pending" ang incident kahagip na nasulat na sa server.
+        res.json({
             success: true,
             message: 'Offline data synced.',
             tripsSynced: tripRows.map((row) => row.id),
             incidentsSynced: incidentRows.map((row) => row.id),
-            emailSentIds,
+            emailSentIds: [],
             deletedTripIds: deleteIds,
         });
+
+        dispatchEmergencyNotifications(userId)
+            .then((notifiedIds) => {
+                if (notifiedIds.length > 0) {
+                    console.log(`[sync] Notified ${notifiedIds.length} incident(s) for user ${userId}.`);
+                }
+            })
+            .catch((notifyErr: unknown) => {
+                console.error('[sync] Alert notification dispatch failed:', notifyErr);
+            });
+        return;
     } catch (err: unknown) {
         console.error('[sync] Unexpected error:', err);
         return res.status(500).json({ success: false, message: 'Server error while syncing offline data.' });
