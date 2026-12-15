@@ -508,7 +508,7 @@ void setup() {
   wifiMulti.addAP("Dace", "Shin09666741206");
   wifiMulti.addAP("PiCam", "12345678");
   wifiMulti.addAP("Mosh", "09666741206");
-  wifiMulti.addAP("DRIVE", "one-1-intervention")
+  wifiMulti.addAP("DRIVE", "one-1-intervention");
 
   Serial.println("Scanning for available Wi-Fi networks...");
 
