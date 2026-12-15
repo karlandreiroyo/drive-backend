@@ -572,7 +572,8 @@ void setup() {
   wifiMulti.addAP("PiCam", "12345678");
   wifiMulti.addAP("Mosh", "09666741206");
   wifiMulti.addAP("DRIVE", "one-1-intervention");
-
+  wifiMulti.addAP("Drive", "drive123");
+  wifiMulti.addAP("Infinix HOT 30 PLAY", "undatganda23");
   Serial.println("Scanning for available Wi-Fi networks...");
 
   // DIAGNOSTIC (tanggalin na lang kapag okay na ang koneksyon):
