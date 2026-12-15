@@ -55,12 +55,13 @@ int buzzerTone = DEFAULT_BUZZER_TONE;
 const unsigned long PULSE_ON_MS = 500;
 const unsigned long PULSE_OFF_MS = 300;
 const unsigned long FAILSAFE_TIMEOUT_MS = 5000;
-// TINANGGAL: ang CLOUD_STALE_TIMEOUT_MS / stale-cloud stop. Sukat sa aktibong
-// board, ang HTTPS poll ay tumatagal ng 2-4s (at may nakitang 11s at 30s na
-// agwat), kaya pumapatay ang window sa ALERT_ON bago pa ang susunod na poll ->
-// ALERT_ON / CLOUD STALE / ALERT_OFF na paulit-ulit. Habang drowsy=TRUE pa rin
-// sa relay, mananatiling aktibo ang alert; ang pagtigil ay mula na lang sa
-// drowsy=FALSE, /clear o CLEAR_ALERT.
+// BAGO (session gate): ang relay ay nag-se-store ng drowsy=TRUE hanggang sa may
+// magsulat ulit, kaya ang isang LUMANG detection (phone na namatay, tapos na ang
+// session, o dashboard write) ay maaaring magpavibrate sa board na walang
+// aktibong camera/monitoring. Ang age ay kinukwenta sa ORAS NG SERVER
+// (serverTime - timestamp), hindi sa millis() ng board — kaya hindi ito
+// naaapektuhan ng 2-30s na TLS/poll jitter na dati pumapatay sa alert.
+const unsigned long CLOUD_SIGNAL_FRESH_MS = 15000;
 const unsigned long BOOT_GRACE_MS = 3000;
 const unsigned long WIFI_RETRY_MS = 5000;
 const unsigned long TEST_DURATION_MS = 2500;
@@ -75,6 +76,18 @@ bool lastCloudTest = false;
 bool localTestActive = false;
 unsigned long localTestUntil = 0;
 unsigned long lastCloudAlertSeenAt = 0;
+
+// BAGO (session gate) ----
+// cloudBaselineCaptured: ang UNANG nakitang relay record pagkatapos mag-boot ay
+// baseline lang — kung drowsy=TRUE na iyon (stale galing sa naunang session),
+// hindi ito dapat magpavibrate. Ang alert ay nagsisimula lang sa rising edge.
+bool cloudBaselineCaptured = false;
+// cloudAlertSuppressed: manual /clear o CLEAR_ALERT habang drowsy=TRUE pa rin sa
+// relay. Pigilan ang cloud na ibalik ang alert hanggang sa makita ang drowsy=FALSE.
+bool cloudAlertSuppressed = false;
+bool staleSignalAnnounced = false;
+long long lastCloudRecordTimestamp = 0;   // 64-bit: ~1.8e12 ms ang epoch ng app
+unsigned long lastCloudSignalAgeMs = 0;   // para sa Serial diagnostics
 
 bool pulseOn = false;
 bool readyAnnounced = false;
@@ -252,6 +265,7 @@ void handleApiAlert() {
 
 void handleApiClear() {
   Serial.println("--> HTTP /clear");
+  cloudAlertSuppressed = true;  // BAGO: huwag ibalik ng cloud hanggang drowsy=FALSE
   stopAlert();
   sendJson(200, "{\"status\":\"success\",\"message\":\"Alert cleared\"}");
 }
@@ -365,10 +379,61 @@ void pollCloudflareRelay() {
         }
 
         bool cloudDrowsy = doc["drowsy"] | false;
-        if (cloudDrowsy) {
-          // BINAGO: BAWAT poll na drowsy=true ay nagre-refresh ng timestamp at
-          // nagre-assert ng alert, para hindi mamatay ang vibration sa pagitan ng
+
+        // ===== SESSION / FRESHNESS GATE =====
+        // Ang relay ay nagsi-store ng huling POST: timestamp = oras ng pagsulat,
+        // serverTime = oras ng worker. Malaki ang agwat = walang aktibong nagmo-
+        // monitor. Nagbago ang timestamp mula sa nakaraang poll = BAGONG detection,
+        // kahit magkaiba ang clock ng phone at ng server.
+        long long cloudStamp = doc["timestamp"] | 0LL;
+        long long relayNow = doc["serverTime"] | 0LL;
+        bool recordChanged = (cloudStamp > 0LL) && (cloudStamp != lastCloudRecordTimestamp);
+        if (cloudStamp > 0LL) lastCloudRecordTimestamp = cloudStamp;
+
+        bool ageKnown = (cloudStamp > 0LL) && (relayNow > 0LL);
+        long long signalAge = ageKnown ? (relayNow - cloudStamp) : 0LL;
+        if (signalAge < 0LL) signalAge = 0LL;  // mas maaga ang clock ng phone: fresh
+        lastCloudSignalAgeMs = (unsigned long)(signalAge > 900000LL ? 900000LL : signalAge);
+
+        bool signalFresh = !ageKnown || recordChanged ||
+                           signalAge <= (long long)CLOUD_SIGNAL_FRESH_MS;
+
+        if (!cloudBaselineCaptured) {
+          // Unang record pagkatapos mag-boot: BASELINE lang. Kung drowsy=TRUE na ito
+          // (stale galing sa naunang session o dashboard write), tahimik pa rin ang
+          // hardware; ang alert ay nagsisimula sa rising edge ng aktibong session.
+          cloudBaselineCaptured = true;
+          lastCloudDrowsy = cloudDrowsy;
+          Serial.printf("--> CLOUD GATE: baseline drowsy=%s age=%lums -- no alert until a fresh detection\n",
+                        cloudDrowsy ? "TRUE" : "FALSE", lastCloudSignalAgeMs);
+        } else if (!cloudDrowsy) {
+          staleSignalAnnounced = false;
+          cloudAlertSuppressed = false;
+          if (lastCloudDrowsy) {
+            Serial.println("--> CLOUD RELAY: Drowsy = FALSE (Clearing alert)");
+            stopAlert();
+          }
+        } else if (cloudAlertSuppressed) {
+          if (alertActive) {
+            Serial.println("--> CLOUD GATE: drowsy=TRUE pero may manual CLEAR -- pinipigilan ang cloud alert");
+            stopAlert();
+          }
+        } else if (!signalFresh) {
+          if (alertActive && alertFromCloud) {
+            Serial.printf("--> CLOUD GATE: drowsy=TRUE pero walang bagong pagsulat (age=%lums > %lums) -- monitoring inactive\n",
+                          lastCloudSignalAgeMs, CLOUD_SIGNAL_FRESH_MS);
+            stopAlert();
+            staleSignalAnnounced = false;
+          } else if (!staleSignalAnnounced) {
+            Serial.printf("--> CLOUD GATE: drowsy=TRUE pero STALE (age=%lums) -- walang aktibong session, IGNORING\n",
+                          lastCloudSignalAgeMs);
+            staleSignalAnnounced = true;
+          }
+        } else {
+          // BINAGO: BAWAT fresh na drowsy=TRUE na poll ay nagre-refresh ng timestamp
+          // at nagre-assert ng alert, para hindi mamatay ang vibration sa pagitan ng
           // dalawang poll.
+          staleSignalAnnounced = false;
           lastCloudAlertSeenAt = millis();
           if (!lastCloudDrowsy) {
             Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
@@ -383,9 +448,6 @@ void pollCloudflareRelay() {
             alertFromSerial = false;
             alertFromCloud = true;
           }
-        } else if (lastCloudDrowsy) {
-          Serial.println("--> CLOUD RELAY: Drowsy = FALSE (Clearing alert)");
-          stopAlert();
         }
         lastCloudDrowsy = cloudDrowsy;
 
@@ -441,6 +503,7 @@ void handleCommand(const String &cmd, bool fromUsb) {
   } else if (cmd == "DROWSY_ALERT") {
     startAlert(true);
   } else if (cmd == "CLEAR_ALERT") {
+    cloudAlertSuppressed = true;  // BAGO: same rule as HTTP /clear
     stopAlert();
   } else if (cmd == "TEST_ALERT") {
     triggerLocalTest();
@@ -599,10 +662,12 @@ void loop() {
     Serial.println("--> TEST_ALERT_OFF");
   }
 
-  // TINANGGAL ang stale-cloud timeout dito: ang pagpapatay ng alert sa pagitan
-  // ng dalawang poll ang sanhi ng ALERT_ON / CLOUD STALE / ALERT_OFF na loop.
-  // Ang cloud alert ay hihigpitan na lang ng drowsy=FALSE (stopAlert sa poll),
-  // /clear, o CLEAR_ALERT.
+  // WALANG board-side stale timeout dito: ang pagpapatay gamit ang millis() ng
+  // board ang sanhi ng ALERT_ON / CLOUD STALE / ALERT_OFF na loop (2-30s ang
+  // agwat ng TLS poll). Ang paghinga ng alert ay nasa poll na lang, base sa
+  // serverTime - timestamp ng relay (CLOUD_SIGNAL_FRESH_MS). Dito, pulsing ang
+  // motors/buzzer/LEDs habang alertActive; ang FAILSAFE_TIMEOUT ay para lang sa
+  // alert na galing sa SERIAL.
   if (alertActive && !localTestActive && !lastCloudTest) {
     unsigned long interval = pulseOn ? PULSE_ON_MS : PULSE_OFF_MS;
 
