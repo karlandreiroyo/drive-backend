@@ -269,6 +269,16 @@ private fun PiCameraSettingsDialog(
                     color = if (state.ipError || state.isFailure()) Color(0xFFFF6B6B) else Color.LightGray,
                     fontSize = 12.sp
                 )
+                val detail = state.errorDetail
+                if (detail != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = detail,
+                        color = Color(0xFFB0B3B8),
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = when {

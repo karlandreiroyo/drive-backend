@@ -96,6 +96,7 @@ internal class PiCameraController(context: Context) {
     private var cloudBufferedBytes = 0
     private var cloudFramesExtracted = 0
     private var cloudDecodeFailed = 0
+    private var cloudLiveLogged = false
 
     private fun isCloudTarget(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -329,11 +330,23 @@ internal class PiCameraController(context: Context) {
                         resp.body?.string().orEmpty()
                     }
                 }
+                val failure = result.exceptionOrNull()
+                    ?.let { "${it.javaClass.simpleName}: ${it.message ?: "no message"}" }
+                Log.i(
+                    TAG,
+                    if (result.isSuccess) "CLOUDFLARE: CONNECTED (health probe $healthUrl OK)"
+                    else "CLOUDFLARE: NOT CONNECTED (health probe $healthUrl failed: $failure)"
+                )
                 scope.launch(Dispatchers.Main.immediate) {
                     if (closed || requestGeneration != generation) return@launch
                     _state.update {
                         it.copy(
                             isBusy = false,
+                            errorDetail = if (result.isSuccess) {
+                                null
+                            } else {
+                                "Cloudflare relay: NOT CONNECTED\nGET $healthUrl\n$failure"
+                            },
                             message = if (result.isSuccess) "Pi connected" else "Cannot reach Cloudflare: ${result.exceptionOrNull()?.message}"
                         )
                     }
@@ -428,6 +441,9 @@ internal class PiCameraController(context: Context) {
         val address = piToStop
         _state.update { it.copy(isRequested = false, isBusy = address != null, errorDetail = null) }
         if (address == null) {
+            if (cloudWsUrl != null) {
+                Log.i(TAG, "CLOUDFLARE: DISCONNECTED — receiver stopped by the app ($cloudWsUrl)")
+            }
             _state.update { it.copy(message = "Cloudflare camera disconnected") }
             return null
         }
@@ -480,6 +496,8 @@ internal class PiCameraController(context: Context) {
         cloudBufferedBytes = 0
         cloudFramesExtracted = 0
         cloudDecodeFailed = 0
+        cloudLiveLogged = false
+        Log.i(TAG, "CLOUDFLARE: dialing relay (attempt ${retryCount + 1}/${MAX_RETRIES + 1}) -> $normalizedUrl")
 
         val request = Request.Builder().url(normalizedUrl).build()
         watchForCloudVideo(normalizedUrl, requestGeneration)
@@ -489,11 +507,16 @@ internal class PiCameraController(context: Context) {
                 cloudHttpCode = response.code
                 cloudHandshakeMs = SystemClock.elapsedRealtime() - cloudHandshakeStartedAt
                 cloudOpenAt = SystemClock.elapsedRealtime()
+                Log.i(
+                    TAG,
+                    "CLOUDFLARE: CONNECTED — $normalizedUrl (HTTP ${response.code}, ${response.protocol}, " +
+                            "handshake ${cloudHandshakeMs}ms, attempt ${retryCount + 1}/${MAX_RETRIES + 1})"
+                )
                 scope.launch {
                     if (!isCurrent(requestGeneration) || activeWebSocket !== webSocket) return@launch
                     _state.update {
                         it.copy(
-                            message = "Waiting for Pi 5 frames…",
+                            message = "Connected to Cloudflare · waiting for Pi 5 frames…",
                             errorDetail = cloudAttemptSummary(
                                 failure = "connected; no JPEG frame from the Pi publisher yet",
                                 waiting = true
@@ -573,6 +596,15 @@ internal class PiCameraController(context: Context) {
             return
         }
         cloudBufferedBytes = 0
+        if (!cloudLiveLogged) {
+            cloudLiveLogged = true
+            val sinceOpen = if (cloudOpenAt > 0L) SystemClock.elapsedRealtime() - cloudOpenAt else 0L
+            Log.i(
+                TAG,
+                "CLOUDFLARE: CONNECTED AND STREAMING — first decodable JPEG (${jpegBytes.size}B) " +
+                        "${sinceOpen}ms after handshake · $wsUrl"
+            )
+        }
         scope.launch {
             if (!isCurrent(requestGeneration)) return@launch
             retryCount = 0
@@ -604,12 +636,22 @@ internal class PiCameraController(context: Context) {
 
     private fun retryCloudWebSocket(wsUrl: String, requestGeneration: Long, error: String) {
         if (!isCurrent(requestGeneration)) return
-        Log.w(TAG, "Cloud WS $wsUrl error=$error")
         cloudBufferedBytes = synchronized(mjpegBuffer) { mjpegBuffer.size() }
         val detail = cloudAttemptSummary(error)
+        if (cloudOpenAt > 0L) {
+            val heldSec = (SystemClock.elapsedRealtime() - cloudOpenAt) / 1000
+            Log.w(
+                TAG,
+                "CLOUDFLARE: DISCONNECTED after ${heldSec}s · $error · $wsUrl · " +
+                        "$cloudBytesReceived B / $cloudFramesExtracted JPEGs received"
+            )
+        } else {
+            Log.w(TAG, "CLOUDFLARE: NOT CONNECTED, handshake never completed · $error · $wsUrl")
+        }
         releaseCloudWebSocket()
         playbackJob?.cancel()
         if (retryCount >= MAX_RETRIES) {
+            Log.e(TAG, "CLOUDFLARE: NOT CONNECTED — giving up after $MAX_RETRIES retries · $error · $wsUrl")
             _state.update {
                 it.copy(
                     message = "Cloudflare stream failed after $MAX_RETRIES retries: $error",
@@ -621,7 +663,7 @@ internal class PiCameraController(context: Context) {
         retryCount++
         _state.update {
             it.copy(
-                message = "Cloudflare retry $retryCount/$MAX_RETRIES in 2 seconds: $error",
+                message = "Cloudflare disconnected · retry $retryCount/$MAX_RETRIES in 2 seconds: $error",
                 errorDetail = detail
             )
         }
@@ -636,9 +678,9 @@ internal class PiCameraController(context: Context) {
         val opened = cloudOpenAt > 0L
         val heldSec = if (opened) (SystemClock.elapsedRealtime() - cloudOpenAt) / 1000 else 0L
         val handshake = when {
-            opened -> "WebSocket open: HTTP ${if (cloudHttpCode > 0) cloudHttpCode else 101} after ${cloudHandshakeMs}ms"
-            cloudHttpCode > 0 -> "Handshake rejected by relay: HTTP $cloudHttpCode"
-            else -> "Handshake never completed (DNS / TLS / 10s connect timeout)"
+            opened -> "Cloudflare relay: CONNECTED (HTTP ${if (cloudHttpCode > 0) cloudHttpCode else 101} handshake in ${cloudHandshakeMs}ms)"
+            cloudHttpCode > 0 -> "Cloudflare relay: NOT CONNECTED — handshake rejected with HTTP $cloudHttpCode"
+            else -> "Cloudflare relay: NOT CONNECTED — handshake never completed (DNS / TLS / 10s connect timeout)"
         }
         val flow = when {
             cloudBytesReceived == 0L && opened -> "relay accepted the socket but forwarded 0 bytes"
@@ -649,7 +691,7 @@ internal class PiCameraController(context: Context) {
         return buildString {
             appendLine(failure)
             appendLine(handshake)
-            if (opened) appendLine("socket held open for ${heldSec}s${if (waiting) "" else " before this failure"}")
+            if (opened && !waiting) appendLine("held ${heldSec}s before this failure")
             appendLine(flow)
             append("attempt ${retryCount + 1}/${MAX_RETRIES + 1} · ${cloudWsUrl ?: "no endpoint"}")
         }
