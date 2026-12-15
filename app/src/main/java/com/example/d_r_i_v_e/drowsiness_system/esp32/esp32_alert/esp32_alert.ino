@@ -55,13 +55,12 @@ int buzzerTone = DEFAULT_BUZZER_TONE;
 const unsigned long PULSE_ON_MS = 500;
 const unsigned long PULSE_OFF_MS = 300;
 const unsigned long FAILSAFE_TIMEOUT_MS = 5000;
-// BINAGO: dating 6000. Sukat sa aktibong board: ang HTTPS poll ay tumatagal ng
-// 2-4s at may nakitang 11s at 30s na agwat (ang default TLS handshake allowance
-// ng core ay 120s, kaya nakadagdag ng setHandshakeTimeout(5) sa ibaba). Ang 6s
-// window ay pumapatay sa ALERT_ON bago pa ang susunod na poll -> ALERT_ON /
-// CLOUD STALE / ALERT_OFF na paulit-ulit. Ang 15s ay sapat na buffer sa jitter
-// habang pinapatay pa rin ang alert kapag talagang wala nang drowsy=TRUE.
-const unsigned long CLOUD_STALE_TIMEOUT_MS = 15000;
+// TINANGGAL: ang CLOUD_STALE_TIMEOUT_MS / stale-cloud stop. Sukat sa aktibong
+// board, ang HTTPS poll ay tumatagal ng 2-4s (at may nakitang 11s at 30s na
+// agwat), kaya pumapatay ang window sa ALERT_ON bago pa ang susunod na poll ->
+// ALERT_ON / CLOUD STALE / ALERT_OFF na paulit-ulit. Habang drowsy=TRUE pa rin
+// sa relay, mananatiling aktibo ang alert; ang pagtigil ay mula na lang sa
+// drowsy=FALSE, /clear o CLEAR_ALERT.
 const unsigned long BOOT_GRACE_MS = 3000;
 const unsigned long WIFI_RETRY_MS = 5000;
 const unsigned long TEST_DURATION_MS = 2500;
@@ -328,8 +327,7 @@ void pollCloudflareRelay() {
   cloudClient.setInsecure();
   // BINAGO: ang default ng core (NetworkClientSecure.cpp:41) ay 120,000 ms bawat
   // TLS handshake, at blocking ang handshake na iyan sa loob ng loop(). Kaya
-  // 3-30 segundo ang nakikita sa pagitan ng polls sa halip na 1s — at ang 6s
-  // stale window ay pumapatay sa ALERT_ON bago pa ang susunod na poll.
+  // 3-30 segundo ang nakikita sa pagitan ng polls sa halip na 1s.
   // (Ang argument ay SEGUNDO: i-multiply ng 1000 sa loob ng setHandshakeTimeout.)
   cloudClient.setHandshakeTimeout(5);
   HTTPClient &http = cloudHttp;
@@ -368,12 +366,9 @@ void pollCloudflareRelay() {
 
         bool cloudDrowsy = doc["drowsy"] | false;
         if (cloudDrowsy) {
-          // BINAGO: ang lastCloudAlertSeenAt ay naire-refresh dati lang sa
-          // rising edge, at ang startAlert ay tumatawag lang kung
-          // !lastCloudDrowsy. Kaya kapag naputol ang alert (stale timeout o
-          // failsafe) habang drowsy=TRUE pa rin sa relay, nanatiling tahimik ang
-          // hardware hanggang sa mag-toggle ang flag ng app. Ngayon: BAWAT poll
-          // na drowsy=true ay nagre-refresh at nagre-assert ng alert.
+          // BINAGO: BAWAT poll na drowsy=true ay nagre-refresh ng timestamp at
+          // nagre-assert ng alert, para hindi mamatay ang vibration sa pagitan ng
+          // dalawang poll.
           lastCloudAlertSeenAt = millis();
           if (!lastCloudDrowsy) {
             Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
@@ -509,10 +504,11 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
-  // PALITAN ng sarili mong Wi-Fi credentials
-  wifiMulti.addAP("YOUR_WIFI_1", "YOUR_PASSWORD_1");
-  wifiMulti.addAP("YOUR_WIFI_2", "YOUR_PASSWORD_2");
-  wifiMulti.addAP("YOUR_WIFI_3", "YOUR_PASSWORD_3");
+  // Existing WiFiMulti networks
+  wifiMulti.addAP("Dace", "Shin09666741206");
+  wifiMulti.addAP("PiCam", "12345678");
+  wifiMulti.addAP("Mosh", "09666741206");
+  wifiMulti.addAP("DRIVE", "one-1-intervention")
 
   Serial.println("Scanning for available Wi-Fi networks...");
 
@@ -603,17 +599,10 @@ void loop() {
     Serial.println("--> TEST_ALERT_OFF");
   }
 
-  // BINAGO: ang stale-cloud timeout ay para lang sa alert na GALING SA CLOUD.
-  // Dati, ang lumang lastCloudAlertSeenAt ay nagpapahinto agad sa mga bagong
-  // alert mula sa local HTTP (/alert), kaya biglang tumatahimik ang hardware.
-  bool cloudDriven = (alertActive && alertFromCloud) || lastCloudTest;
-  if (cloudDriven && !localTestActive &&
-      lastCloudAlertSeenAt > 0 &&
-      now - lastCloudAlertSeenAt >= CLOUD_STALE_TIMEOUT_MS) {
-    Serial.println("--> CLOUD STALE: walang bagong cloud signal, stopping alert");
-    stopAlert();
-  }
-
+  // TINANGGAL ang stale-cloud timeout dito: ang pagpapatay ng alert sa pagitan
+  // ng dalawang poll ang sanhi ng ALERT_ON / CLOUD STALE / ALERT_OFF na loop.
+  // Ang cloud alert ay hihigpitan na lang ng drowsy=FALSE (stopAlert sa poll),
+  // /clear, o CLEAR_ALERT.
   if (alertActive && !localTestActive && !lastCloudTest) {
     unsigned long interval = pulseOn ? PULSE_ON_MS : PULSE_OFF_MS;
 
