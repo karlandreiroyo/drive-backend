@@ -14,6 +14,11 @@ const DETECTION_TYPE_MAX_LENGTH = 64;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
+// Ilang millisecond ang hintayin pagkatapos ng nakumpirmang detection bago
+// i-dispatch ang SMS/Gmail. Para hindi pumutok agad ang notification sa isang
+// instantaneous o maikling trigger.
+const NOTIFY_DISPATCH_DELAY_MS = 2000;
+
 function resolveCategory(detectionType: string): AlertCategory {
     const normalized = detectionType.toLowerCase();
     if (
@@ -144,16 +149,21 @@ router.post('/detections', async (req: Request, res: Response): Promise<Response
             category,
         };
 
-        if (user.phone) {
-            sendEmergencyIncidentSms([String(user.phone)], user.full_name ?? null, [incident]).catch((err) => {
-                console.error('[detectionsRoutes] iProg SMS error:', err);
-            });
-        }
-        if (user.email) {
-            sendEmergencyIncidentEmail(String(user.email), user.full_name ?? null, [incident]).catch((err) => {
-                console.error('[detectionsRoutes] Brevo email error:', err);
-            });
-        }
+        // Bagay: hintayin muna ang ~2s pagkatapos kumpirmahin ang detection bago
+        // magpadala ng SMS/email, para hindi agad sa unang millisecond pumutok ang
+        // notification sa maikling frame noise.
+        setTimeout(() => {
+            if (user.phone) {
+                sendEmergencyIncidentSms([String(user.phone)], user.full_name ?? null, [incident]).catch((err) => {
+                    console.error('[detectionsRoutes] iProg SMS error:', err);
+                });
+            }
+            if (user.email) {
+                sendEmergencyIncidentEmail(String(user.email), user.full_name ?? null, [incident]).catch((err) => {
+                    console.error('[detectionsRoutes] Brevo email error:', err);
+                });
+            }
+        }, NOTIFY_DISPATCH_DELAY_MS);
 
         return res.status(201).json({
             success: true,

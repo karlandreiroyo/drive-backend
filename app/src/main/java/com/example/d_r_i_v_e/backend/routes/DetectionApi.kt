@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DetectionEvent(
     val label: String,
@@ -39,6 +40,10 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
     private val _sessionState = MutableStateFlow(DrivingSessionState.Idle)
     val sessionState: StateFlow<DrivingSessionState> = _sessionState.asStateFlow()
     private var sessionGeneration = 0
+
+    // BAGO: ipinapalitan ng generation ang bawat detection so kapag may mas bagong
+    // onset sa loob ng confirmation window, ang pinakabago lang ang ire-rekord.
+    private val confirmGeneration = AtomicInteger(0)
 
     private val _sessionDetectionCount = MutableStateFlow(0)
     val sessionDetectionCount: StateFlow<Int> = _sessionDetectionCount.asStateFlow()
@@ -193,7 +198,20 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
             timestamp = System.currentTimeMillis()
         )
 
+        val confirmToken = confirmGeneration.incrementAndGet()
+
         viewModelScope.launch {
+            // BAGO (confirmation window): ang BAWAT detection source (phone camera at
+            // Pi/Cloudflare relay) ay dumaan muna sa DETECTION_CONFIRM_DELAY_MS bago
+            // ituring kumpirmado — para ang isang maikling frame noise ay hindi agad
+            // nagpapakita ng banner at hindi agad nagre-record ng insidente. Ang
+            // vibration/buzzer ng ESP32 ay hindi dito nakadepende: nagmumula iyon sa
+            // Esp32AlertController heartbeat, kaya mabilis pa rin ang hardware.
+            delay(DETECTION_CONFIRM_DELAY_MS)
+            if (confirmToken != confirmGeneration.get()) {
+                Log.d(TAG, "Detection ${event.label} superseded by a newer onset before confirmation")
+                return@launch
+            }
             if (activeTrip?.id != trip.id || _sessionState.value != DrivingSessionState.Active) return@launch
             _sessionDetectionCount.update { it + 1 }
             publishLastEvent(event, relayClearOnExpire = !fromRelay)
@@ -384,6 +402,13 @@ class DetectionViewModel(application: Application) : AndroidViewModel(applicatio
 
         /** Gaano katagal mananatili ang lastEvent pagkatapos ng huling detection. */
         const val LAST_EVENT_TTL_MS = 5_000L
+
+        /**
+         * BAGO: gaano kakahaba ang isang onset (drowsy / yawn / head-pose) bago
+         * ituring kumpirmadong detection — iwinawas ang 1-2 frame na ingay ng
+         * ML Kit habang nagde-demo.
+         */
+        const val DETECTION_CONFIRM_DELAY_MS = 1_200L
 
         const val CLOUDFLARE_UPDATE_URL = "https://drive-app-relay.webcam-cloud-server.workers.dev/update"
     }

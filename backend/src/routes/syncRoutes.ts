@@ -23,6 +23,10 @@ const MAX_LABEL = 120;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DROWSINESS_TYPES = ['microsleep', 'drowsiness', 'sleep', 'fatigue', 'drowsy', 'eye', 'yawn'];
 
+// Ilang millisecond ang hintayin pagkatapos ng nakumpirmang detection bago
+// i-dispatch ang SMS/Gmail, para hindi agad pumutok sa unang millisecond.
+const NOTIFY_DISPATCH_DELAY_MS = 2000;
+
 type TripRow = {
     id: string;
     user_id: string;
@@ -220,15 +224,19 @@ router.post('/sync', requireAuth, async (req: AuthenticatedRequest, res: Respons
             deletedTripIds: deleteIds,
         });
 
-        dispatchEmergencyNotifications(userId)
-            .then((notifiedIds) => {
-                if (notifiedIds.length > 0) {
-                    console.log(`[sync] Notified ${notifiedIds.length} incident(s) for user ${userId}.`);
-                }
-            })
-            .catch((notifyErr: unknown) => {
-                console.error('[sync] Alert notification dispatch failed:', notifyErr);
-            });
+        // Bagay: ~2s ang hintayin pagkatapos ng nakumpirmang detection bago i-dispatch
+        // ang SMS/Gmail, para hindi pumutok agad sa unang millisecond ng detection.
+        setTimeout(() => {
+            dispatchEmergencyNotifications(userId)
+                .then((notifiedIds) => {
+                    if (notifiedIds.length > 0) {
+                        console.log(`[sync] Notified ${notifiedIds.length} incident(s) for user ${userId}.`);
+                    }
+                })
+                .catch((notifyErr: unknown) => {
+                    console.error('[sync] Alert notification dispatch failed:', notifyErr);
+                });
+        }, NOTIFY_DISPATCH_DELAY_MS);
         return;
     } catch (err: unknown) {
         console.error('[sync] Unexpected error:', err);

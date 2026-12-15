@@ -56,11 +56,12 @@ const unsigned long PULSE_ON_MS = 500;
 const unsigned long PULSE_OFF_MS = 300;
 const unsigned long FAILSAFE_TIMEOUT_MS = 5000;
 // BINAGO: dating 6000. Sukat sa aktibong board: ang HTTPS poll ay tumatagal ng
-// 2-4s (TLS handshake) at may nakitang 11s at 30s na agwat, kaya ang 6s window
-// ay pumapatay sa ALERT_ON bago pa ang susunod na poll -> ALERT_ON/ALERT_OFF na
-// paulit-ulit sa serial log. Ang 20s ay sapat na buffer sa jitter habang
-// pinapatay pa rin ang alert kapag talagang nawala ang relay/WiFi.
-const unsigned long CLOUD_STALE_TIMEOUT_MS = 20000;
+// 2-4s at may nakitang 11s at 30s na agwat (ang default TLS handshake allowance
+// ng core ay 120s, kaya nakadagdag ng setHandshakeTimeout(5) sa ibaba). Ang 6s
+// window ay pumapatay sa ALERT_ON bago pa ang susunod na poll -> ALERT_ON /
+// CLOUD STALE / ALERT_OFF na paulit-ulit. Ang 15s ay sapat na buffer sa jitter
+// habang pinapatay pa rin ang alert kapag talagang wala nang drowsy=TRUE.
+const unsigned long CLOUD_STALE_TIMEOUT_MS = 15000;
 const unsigned long BOOT_GRACE_MS = 3000;
 const unsigned long WIFI_RETRY_MS = 5000;
 const unsigned long TEST_DURATION_MS = 2500;
@@ -367,11 +368,25 @@ void pollCloudflareRelay() {
 
         bool cloudDrowsy = doc["drowsy"] | false;
         if (cloudDrowsy) {
+          // BINAGO: ang lastCloudAlertSeenAt ay naire-refresh dati lang sa
+          // rising edge, at ang startAlert ay tumatawag lang kung
+          // !lastCloudDrowsy. Kaya kapag naputol ang alert (stale timeout o
+          // failsafe) habang drowsy=TRUE pa rin sa relay, nanatiling tahimik ang
+          // hardware hanggang sa mag-toggle ang flag ng app. Ngayon: BAWAT poll
+          // na drowsy=true ay nagre-refresh at nagre-assert ng alert.
           lastCloudAlertSeenAt = millis();
           if (!lastCloudDrowsy) {
             Serial.println("--> CLOUD RELAY: Drowsy = TRUE (Triggering alert)");
+          }
+          if (!alertActive) {
             startAlert(false);
             alertFromCloud = true; // BAGO: markahan na galing sa cloud
+          } else {
+            // Habang drowsy=true, ang cloud ang may-ari ng alert: tanggalin ang
+            // serial failsafe marker para hindi ito mapatay ng FAILSAFE_TIMEOUT
+            // sa pagitan ng dalawang poll.
+            alertFromSerial = false;
+            alertFromCloud = true;
           }
         } else if (lastCloudDrowsy) {
           Serial.println("--> CLOUD RELAY: Drowsy = FALSE (Clearing alert)");
